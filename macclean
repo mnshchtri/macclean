@@ -1,114 +1,359 @@
 #!/bin/bash
-# macclean — reclaim disk space from junk and redundant files on macOS.
-# Run `macclean --help` for usage.
+# macclean — interactive disk cleanup for macOS, right in your terminal.
+# Run `macclean --help` for every command.
 
-set -u
-VERSION="1.0.0"
+VERSION="2.0.0"
 PROG="$(basename "$0")"
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in *UTF-8*|*utf8*|*UTF8*) ;; *) export LC_ALL=en_US.UTF-8 ;; esac
 
-# ───────────────────────── configuration ─────────────────────────
-PROJECT_DIRS=("$HOME/projects" "$HOME/work" "$HOME/code" "$HOME/dev" "$HOME/src")
+# ═══════════════════════════ configuration ═══════════════════════════
+PROJECT_DIRS=("$HOME/projects" "$HOME/work" "$HOME/code" "$HOME/dev" "$HOME/src")   # where --projects looks
 DUP_DIRS=("$HOME/Downloads" "$HOME/Desktop" "$HOME/Documents" "$HOME/Pictures")
-ALL_CATS="trash sound caches logs installers brew npm pip go cargo gradle xcode docker projects"
-DEFAULT_CATS="trash sound caches logs installers brew npm pip go cargo gradle xcode docker"
+ALL_CATS="trash sound caches appcache logs mail installers brew node pip go cargo gradle xcode docker projects downloads screenshots"
+DEFAULT_CATS="trash sound caches appcache logs mail installers brew node pip go cargo gradle xcode docker"
+TRASH_CATS="installers downloads screenshots"            # moved to the Trash, not deleted
+SCHEDULE_CATS="sound,logs,brew,node,pip,xcode,docker"     # what automatic cleanups remove
 
-UCACHE="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)"   # /var/folders/.../C/
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/macclean"
+HISTORY="$STATE_DIR/history.tsv"
+AGENT="com.macclean.auto"
+PLIST="$HOME/Library/LaunchAgents/$AGENT.plist"
+UCACHE="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)"    # /var/folders/.../C/
 XC="$HOME/Library/Developer/Xcode"
-TMPD="$(mktemp -d)"; trap 'rm -rf "$TMPD"' EXIT
+SOUND_PKGS=""; [ -n "$UCACHE" ] && SOUND_PKGS="${UCACHE}com.apple.MusicApps"
+MAIL_DL="$HOME/Library/Containers/com.apple.mail/Data/Library/Mail Downloads"
+CARGO_DIRS=("$HOME/.cargo/registry/cache" "$HOME/.cargo/registry/src" "$HOME/.cargo/git/checkouts")
 
-# ───────────────────────── output helpers ─────────────────────────
-if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
-  B=$'\033[1m'; D=$'\033[2m'; G=$'\033[32m'; Y=$'\033[33m'; R=$'\033[31m'; C=$'\033[36m'; N=$'\033[0m'
-else B=; D=; G=; Y=; R=; C=; N=; fi
-no_color() { B=; D=; G=; Y=; R=; C=; N=; }
+TMPD="$(mktemp -d -t macclean)" || exit 1
+LIVE=0; [ -t 1 ] && LIVE=1
+SAVED_STTY=""
+
+on_exit() {
+  local j; for j in $(jobs -p); do kill "$j" 2>/dev/null; done
+  [ -n "$SAVED_STTY" ] && stty "$SAVED_STTY" </dev/tty 2>/dev/null
+  [ -t 1 ] && printf '\033[?25h'
+  rm -rf "$TMPD"
+}
+trap on_exit EXIT
+trap 'printf "\n"; exit 130' INT TERM
+
+# ═══════════════════════════ look & feel ═══════════════════════════
+set_colors() {
+  if [ "$1" = 1 ]; then
+    B=$'\033[1m' N=$'\033[0m' ACC=$'\033[38;5;141m' CY=$'\033[38;5;80m'
+    G=$'\033[38;5;114m' Y=$'\033[38;5;221m' R=$'\033[38;5;203m' GR=$'\033[38;5;245m'
+  else B= N= ACC= CY= G= Y= R= GR=; fi
+}
+USE_COLOR=0; [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && USE_COLOR=1
+for _a in "$@"; do [ "$_a" = --no-color ] && USE_COLOR=0; done
+set_colors "$USE_COLOR"
+EL=$'\033[K'
+SPIN=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
 
 say()  { printf '%s\n' "$*"; }
-bold() { printf '%s%s%s\n' "$B" "$*" "$N"; }
-dim()  { printf '%s%s%s\n' "$D" "$*" "$N"; }
-warn() { printf '%s%s%s\n' "$Y" "$*" "$N" >&2; }
-die()  { printf '%s%s: %s%s\n' "$R" "$PROG" "$*" "$N" >&2; exit 1; }
+die()  { printf '%s✗ %s: %s%s\n' "$R" "$PROG" "$*" "$N" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
+in_list() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
+tilde() { printf '%s' "${1/#$HOME/~}"; }
+cursor_off() { [ "$LIVE" = 1 ] && printf '\033[?25l'; }
+cursor_on()  { [ "$LIVE" = 1 ] && printf '\033[?25h'; }
 
-kb_of()   { du -sk "$@" 2>/dev/null | awk '{s+=$1} END{print s+0}'; }
-kb_list() { [ -s "$1" ] && tr '\n' '\0' < "$1" | xargs -0 du -sk 2>/dev/null | awk '{s+=$1} END{print s+0}' || echo 0; }
-human()   { awk -v k="$1" 'BEGIN{ split("KB MB GB TB",u); i=1; while (k>=1024 && i<4) {k/=1024; i++}; printf "%.1f %s", k, u[i] }'; }
+kb_of() { [ $# -eq 0 ] && { echo 0; return; }; du -sk "$@" 2>/dev/null | awk '{s+=$1} END{print s+0}'; }
+kb_list() { if [ -s "$1" ]; then tr '\n' '\0' < "$1" | xargs -0 du -sk 2>/dev/null | awk '{s+=$1} END{print s+0}'; else echo 0; fi; }
 free_kb() { df -k "$HOME" | awk 'NR==2{print $4}'; }
-empty_dir() { [ -d "${1:?}" ] && find "$1" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; return 0; }
-to_trash() {
-  local src="$1" base dest
-  base="$(basename "$src")"; dest="$HOME/.Trash/$base"
-  [ -e "$dest" ] && dest="$HOME/.Trash/${base%.*}-$(date +%s)-$RANDOM.${base##*.}"
-  mv "$src" "$dest"
+human() {
+  awk -v k="${1:-0}" 'BEGIN{ split("KB MB GB TB",u); i=1; if (k<1) {print "0 KB"; exit}
+    while (k>=1024 && i<4) {k/=1024; i++}; if (k>=100) printf "%.0f %s\n", k, u[i]; else printf "%.1f %s\n", k, u[i] }'
+}
+rep() { local s="" i=0; while [ $i -lt "$2" ]; do s="$s$1"; i=$((i + 1)); done; printf '%s' "$s"; }
+
+# fit VAR TEXT WIDTH: pad/truncate to WIDTH chars (keeps the start). fit_end keeps the end (for paths).
+fit() {
+  local _s="$2" _w=$3; [ "$_w" -lt 1 ] && { printf -v "$1" '%s' ''; return; }
+  [ ${#_s} -gt "$_w" ] && _s="${_s:0:$((_w - 1))}…"
+  printf -v "$1" '%s%*s' "$_s" $((_w - ${#_s})) ''
+}
+fit_end() {
+  local _s="$2" _w=$3; [ "$_w" -lt 1 ] && { printf -v "$1" '%s' ''; return; }
+  [ ${#_s} -gt "$_w" ] && _s="…${_s:$((${#_s} - _w + 1))}"
+  printf -v "$1" '%s%*s' "$_s" $((_w - ${#_s})) ''
+}
+bar() {   # bar KB MAX WIDTH [COLOR]
+  local kb=${1:-0} max=${2:-1} w=$3 col=${4:-$ACC} f
+  [ "$max" -gt 0 ] || max=1
+  f=$((kb * w / max)); [ "$kb" -gt 0 ] && [ $f -eq 0 ] && f=1; [ $f -gt "$w" ] && f=$w
+  printf '%s%s%s%s%s' "$col" "$(rep █ $f)" "$GR" "$(rep ░ $((w - f)))" "$N"
+}
+box() {   # box LINE... (plain text)
+  local w=0 l p
+  for l in "$@"; do [ ${#l} -gt $w ] && w=${#l}; done
+  printf '  %s╭%s╮%s\n' "$ACC" "$(rep ─ $((w + 4)))" "$N"
+  for l in "$@"; do fit p "$l" $w; printf '  %s│%s  %s%s%s  %s│%s\n' "$ACC" "$N" "$B" "$p" "$N" "$ACC" "$N"; done
+  printf '  %s╰%s╯%s\n' "$ACC" "$(rep ─ $((w + 4)))" "$N"
+}
+title_line() { printf '\n  %s✦ macclean%s %s›%s %s%s%s\n\n' "$ACC$B" "$N" "$GR" "$N" "$B" "$1" "$N"; }
+gauge() {
+  local t a u pct col
+  set -- $(df -k "$HOME" | awk 'NR==2{print $2, $4}'); t=$1; a=$2
+  u=$((t - a)); pct=$((u * 100 / t))
+  col=$G; [ $pct -ge 75 ] && col=$Y; [ $pct -ge 90 ] && col=$R
+  printf '  %sDisk%s  %s  %s%s%d%% used%s  %s·%s  %s%s free%s %sof %s%s\n' "$B" "$N" "$(bar $u $t 28 "$col")" \
+    "$col" "$B" $pct "$N" "$GR" "$N" "$B" "$(human $a)" "$N" "$GR" "$(human $t)" "$N"
+}
+notify() { osascript -e "display notification \"$1\" with title \"macclean\"" >/dev/null 2>&1; }
+
+# ═══════════════════════════ keyboard & prompts ═══════════════════════════
+read_key() {
+  local k="" r=""
+  IFS= read -rsn1 k </dev/tty
+  if [ "$k" = $'\033' ]; then
+    IFS= read -rsn1 -t 1 r </dev/tty; k="$k$r"
+    if [ "$r" = "[" ] || [ "$r" = "O" ]; then
+      IFS= read -rsn1 -t 1 r </dev/tty; k="$k$r"
+      case "$r" in [0-9]) IFS= read -rsn1 -t 1 r </dev/tty; k="$k$r" ;; esac
+    fi
+  fi
+  KEY_RAW="$k"
+  case "$k" in
+    $'\033[A'|$'\033OA'|k) KEY=up ;;
+    $'\033[B'|$'\033OB'|j) KEY=down ;;
+    $'\033[H'|$'\033OH'|$'\033[1~'|g) KEY=home ;;
+    $'\033[F'|$'\033OF'|$'\033[4~'|G) KEY=end ;;
+    $'\033[5~') KEY=pgup ;;
+    $'\033[6~') KEY=pgdn ;;
+    ' ') KEY=space ;;
+    ''|$'\n'|$'\r') KEY=enter ;;
+    $'\033') KEY=esc ;;
+    *) KEY="$k" ;;
+  esac
+}
+need_tty() { [ -t 0 ] && [ -t 1 ] || die "$1"; }
+
+# ask_yn QUESTION → 0 for yes. Always asks (callers decide whether --yes skips it).
+ask_yn() {
+  printf '\n  %s?%s %s %s[y/N]%s ' "$ACC$B" "$N" "$1" "$GR" "$N"
+  read_key
+  if [ "$KEY_RAW" = y ] || [ "$KEY_RAW" = Y ]; then printf '%syes%s\n' "$G" "$N"; return 0; fi
+  printf '%sno%s\n' "$GR" "$N"; return 1
 }
 
-# ───────────────────────── categories ─────────────────────────
-# Each category has: desc_<cat> (one line), size_<cat> (prints KB), clean_<cat>.
+# Inline checkbox picker. Uses P_LABEL P_KB P_DESC P_SEL; $1 prompt, $2 label width, $3 "end" to
+# truncate labels from the left (paths). Returns 1 if cancelled. Draws in place, then collapses.
+picker() {
+  local prompt="$1" lw="$2" mode="${3:-}" n=${#P_LABEL[@]} cur=0 off=0 i max=1 rows cols view dw
+  local total cnt F lab desc ptr box sz lines=0 first=1 tmp more rc=0
+  local -a PH PB
+  for ((i = 0; i < n; i++)); do [ "${P_KB[i]}" -gt "$max" ] && max=${P_KB[i]}; done
+  for ((i = 0; i < n; i++)); do printf -v tmp '%9s' "$(human "${P_KB[i]}")"; PH[i]=$tmp; PB[i]=$(bar "${P_KB[i]}" "$max" 12); done
+  SAVED_STTY=$(stty -g </dev/tty); stty -echo </dev/tty
+  cursor_off
+  while :; do
+    rows=$(tput lines); cols=$(tput cols)
+    view=$((rows - 7)); [ $view -gt 15 ] && view=15; [ $view -lt 3 ] && view=3; [ $view -gt $n ] && view=$n
+    [ $cur -lt $off ] && off=$cur
+    [ $cur -ge $((off + view)) ] && off=$((cur - view + 1))
+    total=0; cnt=0
+    for ((i = 0; i < n; i++)); do [ "${P_SEL[i]}" = 1 ] && { total=$((total + P_KB[i])); cnt=$((cnt + 1)); }; done
+    dw=$((cols - 35 - lw))
+    F="  ${ACC}${B}?${N} ${B}${prompt}${N}  ${GR}↑↓ move · space toggle · a all · n none · ⏎ confirm · q cancel${N}${EL}"$'\n'
+    for ((i = off; i < off + view; i++)); do
+      if [ "${P_SEL[i]}" = 1 ]; then box="${G}◉${N}"; else box="${GR}○${N}"; fi
+      if [ "$mode" = end ]; then fit_end lab "${P_LABEL[i]}" "$lw"; else fit lab "${P_LABEL[i]}" "$lw"; fi
+      if [ $i -eq $cur ]; then ptr="${ACC}${B}❯${N}"; lab="${B}${lab}${N}"; else ptr=" "; fi
+      F="$F  $ptr $box  $lab  ${B}${PH[i]}${N}  ${PB[i]}"
+      if [ $dw -ge 10 ]; then fit desc "${P_DESC[i]}" "$dw"; F="$F  ${GR}${desc}${N}"; fi
+      F="$F${EL}"$'\n'
+    done
+    more=""
+    [ $off -gt 0 ] && more="↑ $off more"
+    [ $((off + view)) -lt $n ] && more="${more:+$more  }↓ $((n - off - view)) more"
+    F="$F       ${GR}${more}${N}${EL}"$'\n'
+    F="$F  Selected ${B}${cnt}${N} of ${n}  ${GR}·${N}  ${G}${B}$(human $total)${N}${EL}"$'\n'
+    fit desc "${P_DESC[cur]}" $((cols - 6))
+    F="$F  ${GR}ℹ ${desc}${N}${EL}"
+    [ $first = 1 ] || printf '\r\033[%dA' "$lines"
+    first=0
+    printf '%s\033[J' "$F"
+    lines=$((view + 3))
+    read_key
+    case "$KEY" in
+      up)    cur=$(((cur - 1 + n) % n)) ;;
+      down)  cur=$(((cur + 1) % n)) ;;
+      home)  cur=0 ;;
+      end)   cur=$((n - 1)) ;;
+      pgup)  cur=$((cur - view)); [ $cur -lt 0 ] && cur=0 ;;
+      pgdn)  cur=$((cur + view)); [ $cur -ge $n ] && cur=$((n - 1)) ;;
+      space) P_SEL[cur]=$((1 - ${P_SEL[cur]})) ;;
+      a|A)   for ((i = 0; i < n; i++)); do P_SEL[i]=1; done ;;
+      n|N)   for ((i = 0; i < n; i++)); do P_SEL[i]=0; done ;;
+      enter) rc=0; break ;;
+      q|Q|esc) rc=1; break ;;
+    esac
+  done
+  # Collapse the picker into one summary line.
+  printf '\r\033[%dA\033[J' "$lines"
+  if [ $rc = 0 ]; then printf '  %s✓%s %s  %s%d selected · %s%s\n' "$G" "$N" "$prompt" "$GR" "$cnt" "$(human $total)" "$N"
+  else printf '  %s✗%s %s  %scancelled%s\n' "$R" "$N" "$prompt" "$GR" "$N"; fi
+  stty "$SAVED_STTY" </dev/tty; SAVED_STTY=""
+  cursor_on
+  return $rc
+}
 
-desc() {
+# run_spin MESSAGE COMMAND... : run in the background with a spinner.
+run_spin() {
+  local msg="$1" pid i=0; shift
+  "$@" & pid=$!
+  if [ "$LIVE" = 1 ]; then
+    cursor_off
+    while kill -0 $pid 2>/dev/null; do printf '\r  %s%s%s %s%s' "$ACC" "${SPIN[i % 10]}" "$N" "$msg" "$EL"; i=$((i + 1)); sleep 0.08; done
+    printf '\r%s' "$EL"; cursor_on
+  fi
+  wait $pid
+}
+
+# ═══════════════════════════ cleanup categories ═══════════════════════════
+cat_title() {
   case "$1" in
-    trash)      echo "Empty the Trash" ;;
-    sound)      echo "Leftover GarageBand/Logic sound-library installer .pkg files" ;;
-    caches)     echo "App caches in ~/Library/Caches (apps rebuild them)" ;;
-    logs)       echo "User logs and crash reports" ;;
-    installers) echo "Old .dmg/.pkg/.iso files in Downloads (moved to Trash)" ;;
-    brew)       echo "Homebrew old versions, downloads and unused dependencies" ;;
-    npm)        echo "npm download cache" ;;
-    pip)        echo "pip download cache" ;;
-    go)         echo "Go build and module cache" ;;
-    cargo)      echo "Cargo registry cache" ;;
-    gradle)     echo "Gradle caches" ;;
-    xcode)      echo "Xcode DerivedData, device support files, unavailable simulators" ;;
-    docker)     echo "Docker build cache and untagged images (volumes/containers kept)" ;;
-    projects)   echo "node_modules, Rust target/, .next, __pycache__ in inactive projects" ;;
+    trash) echo "Trash" ;;                         sound) echo "GarageBand/Logic leftovers" ;;
+    caches) echo "App caches" ;;                   appcache) echo "Browser & Electron caches" ;;
+    logs) echo "Logs & crash reports" ;;           mail) echo "Mail attachment copies" ;;
+    installers) echo "Old installers" ;;           brew) echo "Homebrew" ;;
+    node) echo "Node package caches" ;;            pip) echo "pip cache" ;;
+    go) echo "Go build & module cache" ;;          cargo) echo "Cargo registry cache" ;;
+    gradle) echo "Gradle caches" ;;                xcode) echo "Xcode junk" ;;
+    docker) echo "Docker junk" ;;                  projects) echo "Project build output" ;;
+    downloads) echo "Old Downloads" ;;             screenshots) echo "Old screenshots" ;;
+  esac
+}
+cat_desc() {
+  case "$1" in
+    trash)       echo "Permanently deletes everything in the Trash." ;;
+    sound)       echo "Installer .pkg files GarageBand/Logic leave after downloading sounds. Installed sounds are kept." ;;
+    caches)      echo "Files apps keep in ~/Library/Caches to load faster. Apps recreate them." ;;
+    appcache)    echo "Cache folders of Chrome, Brave, Discord, VS Code and other Electron apps. Quit them first." ;;
+    logs)        echo "Old log files and crash reports." ;;
+    mail)        echo "Copies Mail saved when you opened attachments. The emails keep their attachments." ;;
+    installers)  echo ".dmg/.pkg/.iso files in Downloads older than $AGE days. Moved to the Trash." ;;
+    brew)        echo "Old Homebrew package versions, downloads and unused dependencies." ;;
+    node)        echo "npm, yarn, pnpm and bun download caches. Re-downloaded when needed." ;;
+    pip)         echo "Python package download cache." ;;
+    go)          echo "Go build cache and downloaded modules. Re-downloaded on the next build." ;;
+    cargo)       echo "Downloaded Rust crates. Re-downloaded on the next build." ;;
+    gradle)      echo "Gradle build caches." ;;
+    xcode)       echo "DerivedData, device support files, simulator caches and unavailable simulators." ;;
+    docker)      echo "Build cache and untagged images. Volumes, containers and tagged images are kept." ;;
+    projects)    echo "node_modules, Rust target/, .next, __pycache__ in projects untouched for $AGE days." ;;
+    downloads)   echo "Anything in Downloads untouched for $AGE days. Moved to the Trash." ;;
+    screenshots) echo "Screenshots and screen recordings older than $AGE days. Moved to the Trash." ;;
   esac
 }
 
-SOUND_PKGS="${UCACHE}com.apple.MusicApps"
-size_trash()  { kb_of "$HOME/.Trash"; }
-clean_trash() { empty_dir "$HOME/.Trash"; }
+empty_dir() { [ -n "$1" ] && [ -d "$1" ] && find "$1" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; return 0; }
+to_trash() {
+  [ "$DRY_RUN" = 1 ] && return 0
+  local src="$1" base dest
+  base="$(basename "$src")"; dest="$HOME/.Trash/$base"
+  if [ -e "$dest" ]; then
+    case "$base" in
+      ?*.*) dest="$HOME/.Trash/${base%.*} $(date +%H.%M.%S)-$RANDOM.${base##*.}" ;;
+      *)    dest="$HOME/.Trash/$base $(date +%H.%M.%S)-$RANDOM" ;;
+    esac
+  fi
+  mv "$src" "$dest"
+}
+trash_list() { local f; while IFS= read -r f; do [ -e "$f" ] && to_trash "$f"; done < "$1"; return 0; }
 
-size_sound()  { kb_of "$SOUND_PKGS"; }
+# lst NAME GENERATOR: build a path list once per run, print the list's file name.
+lst() {
+  local f="$TMPD/list.$1"
+  [ -f "$f" ] || { "$2" > "$f.tmp" 2>/dev/null; mv "$f.tmp" "$f"; }
+  printf '%s' "$f"
+}
+
+size_trash()  { kb_of "$HOME/.Trash"; }
+clean_trash() {
+  ls -A "$HOME/.Trash" >/dev/null 2>&1 || { echo "no permission — give your terminal Full Disk Access, or empty the Trash in Finder"; return 1; }
+  empty_dir "$HOME/.Trash"
+}
+
+size_sound()  { [ -n "$SOUND_PKGS" ] && kb_of "$SOUND_PKGS" || echo 0; }
 clean_sound() {
-  if pgrep -xq GarageBand || pgrep -q "Logic Pro"; then warn "   GarageBand/Logic is running — quit it first. Skipped."; return 1; fi
+  if pgrep -xq GarageBand || pgrep -q "Logic Pro"; then echo "GarageBand/Logic is running — quit it first"; return 1; fi
   rm -rf "${SOUND_PKGS:?}"
 }
 
-size_caches()  { kb_of "$HOME/Library/Caches" "${UCACHE}clang"; }
-clean_caches() { empty_dir "$HOME/Library/Caches"; rm -rf "${UCACHE:?}clang" 2>/dev/null; return 0; }
+size_caches()  { kb_of "$HOME/Library/Caches" ${UCACHE:+"${UCACHE}clang"}; }
+clean_caches() { empty_dir "$HOME/Library/Caches"; [ -n "$UCACHE" ] && rm -rf "${UCACHE}clang"; return 0; }
+
+gen_appcache() {
+  find "$HOME/Library/Application Support" -maxdepth 6 -type d \( -name 'Code Cache' -o -name GPUCache \
+    -o -name DawnCache -o -name DawnGraphiteCache -o -name DawnWebGPUCache -o -name GrShaderCache -o -name ShaderCache \
+    -o -name CacheStorage -o -name CachedData -o -name CachedExtensionVSIXs -o -name Cache \) -prune 2>/dev/null |
+  while IFS= read -r d; do
+    if [ "$(basename "$d")" = Cache ]; then   # plain "Cache" only when it's clearly a Chromium/Electron cache
+      [ -d "$(dirname "$d")/Code Cache" ] || [ -d "$(dirname "$d")/GPUCache" ] || continue
+    fi
+    printf '%s\n' "$d"
+  done
+}
+size_appcache()  { kb_list "$(lst appcache gen_appcache)"; }
+clean_appcache() { local d; while IFS= read -r d; do empty_dir "$d"; done < "$(lst appcache gen_appcache)"; return 0; }
 
 size_logs()  { kb_of "$HOME/Library/Logs"; }
 clean_logs() { empty_dir "$HOME/Library/Logs"; }
 
-find_installers() {
-  [ -f "$TMPD/installers" ] && return
-  find "$HOME/Downloads" -maxdepth 2 -type f \( -iname '*.dmg' -o -iname '*.pkg' -o -iname '*.mpkg' -o -iname '*.iso' \) \
-    -mtime +"$AGE" > "$TMPD/installers" 2>/dev/null
-}
-size_installers()  { find_installers; kb_list "$TMPD/installers"; }
-clean_installers() { find_installers; while IFS= read -r f; do to_trash "$f"; done < "$TMPD/installers"; }
+size_mail()  { kb_of "$MAIL_DL"; }
+clean_mail() { empty_dir "$MAIL_DL"; }
 
-size_brew()  { have brew && kb_of "$(brew --cache)" || echo 0; }
+gen_installers() {
+  find "$HOME/Downloads" -maxdepth 2 -type f \( -iname '*.dmg' -o -iname '*.pkg' -o -iname '*.mpkg' -o -iname '*.iso' \) -mtime +"$AGE"
+}
+size_installers()  { kb_list "$(lst installers gen_installers)"; }
+clean_installers() { trash_list "$(lst installers gen_installers)"; }
+
+size_brew() {
+  have brew || { echo 0; return; }
+  brew cleanup --prune=all -n 2>/dev/null | awk '/would free approximately/ { for (i=1;i<=NF;i++) if ($i ~ /^[0-9.]+(B|KB|MB|GB|TB)$/) {
+    v=$i; n=v+0; u=v; gsub(/[0-9.]/,"",u); s=n*((u=="TB")?1073741824:(u=="GB")?1048576:(u=="MB")?1024:(u=="KB")?1:0) } }
+    END { printf "%d\n", s }'
+}
 clean_brew() { brew cleanup --prune=all -s >/dev/null 2>&1; brew autoremove >/dev/null 2>&1; return 0; }
 
-size_npm()  { have npm && kb_of "$HOME/.npm/_cacache" || echo 0; }
-clean_npm() { npm cache clean --force >/dev/null 2>&1; }
+node_dirs() {
+  [ -d "$HOME/.npm/_cacache" ] && echo "$HOME/.npm/_cacache"
+  have yarn && (cd "$HOME" && yarn cache dir 2>/dev/null)
+  have pnpm && (cd "$HOME" && pnpm store path 2>/dev/null)
+  [ -d "$HOME/.bun/install/cache" ] && echo "$HOME/.bun/install/cache"
+}
+size_node() {
+  local -a d=(); local l
+  while IFS= read -r l; do [ -n "$l" ] && [ -d "$l" ] && d+=("$l"); done < <(node_dirs)
+  [ ${#d[@]} -gt 0 ] && kb_of "${d[@]}" || echo 0
+}
+clean_node() {
+  have npm && npm cache clean --force >/dev/null 2>&1
+  have yarn && (cd "$HOME" && yarn cache clean >/dev/null 2>&1)
+  have pnpm && (cd "$HOME" && pnpm store prune >/dev/null 2>&1)
+  rm -rf "$HOME/.bun/install/cache"; return 0
+}
 
 size_pip()  { have pip3 && kb_of "$(pip3 cache dir 2>/dev/null)" || echo 0; }
-clean_pip() { pip3 cache purge >/dev/null 2>&1; }
+clean_pip() { pip3 cache purge >/dev/null 2>&1; return 0; }
 
 size_go()  { have go && kb_of "$(go env GOMODCACHE)" "$(go env GOCACHE)" || echo 0; }
 clean_go() { go clean -cache -modcache >/dev/null 2>&1; }
 
-CARGO_DIRS=("$HOME/.cargo/registry/cache" "$HOME/.cargo/registry/src" "$HOME/.cargo/git/checkouts")
 size_cargo()  { kb_of "${CARGO_DIRS[@]}"; }
 clean_cargo() { rm -rf "${CARGO_DIRS[@]}"; }
 
 size_gradle()  { kb_of "$HOME/.gradle/caches"; }
 clean_gradle() { rm -rf "$HOME/.gradle/caches"; }
 
-size_xcode()  { kb_of "$XC/DerivedData" "$XC/iOS DeviceSupport" "$XC/watchOS DeviceSupport"; }
+XC_DIRS=("$XC/DerivedData" "$XC/iOS DeviceSupport" "$XC/watchOS DeviceSupport" "$HOME/Library/Developer/CoreSimulator/Caches")
+size_xcode()  { kb_of "${XC_DIRS[@]}"; }
 clean_xcode() {
-  empty_dir "$XC/DerivedData"; empty_dir "$XC/iOS DeviceSupport"; empty_dir "$XC/watchOS DeviceSupport"
+  local d; for d in "${XC_DIRS[@]}"; do empty_dir "$d"; done
   have xcrun && xcrun simctl delete unavailable >/dev/null 2>&1; return 0
 }
 
@@ -117,52 +362,253 @@ size_docker() {
   docker_up || { echo 0; return; }
   docker system df --format '{{.Type}}\t{{.Reclaimable}}' 2>/dev/null | awk -F'\t' '
     $1=="Build Cache" || $1=="Images" { split($2,a," "); v=a[1]; n=v+0; u=v; gsub(/[0-9.]/,"",u)
-      m=(u=="TB")?1073741824:(u=="GB")?1048576:(u=="MB")?1024:(u=="kB")?1:0; s+=n*m }
-    END{printf "%d\n", s}'
+      s+=n*((u=="TB")?1073741824:(u=="GB")?1048576:(u=="MB")?1024:(u=="kB")?1:0) } END { printf "%d\n", s }'
 }
 clean_docker() {
   docker builder prune -af >/dev/null 2>&1
   docker image prune -f >/dev/null 2>&1
-  # Colima's VM disk only shrinks on the Mac once freed blocks are trimmed.
+  # Colima's VM disk only shrinks on the Mac once the freed blocks are trimmed.
   have colima && colima status >/dev/null 2>&1 && colima ssh -- sudo fstrim -a >/dev/null 2>&1
   return 0
 }
 
-find_artifacts() {
-  [ -f "$TMPD/artifacts" ] && return
-  : > "$TMPD/artifacts"
+gen_artifacts() {
   local root d p n recent
   for root in "${PROJECT_DIRS[@]}"; do
     [ -d "$root" ] || continue
     find "$root" -type d \( -name node_modules -o -name target -o -name .next -o -name __pycache__ \) -prune 2>/dev/null |
     while IFS= read -r d; do
       p="$(dirname "$d")"; n="$(basename "$d")"
-      case "$n" in   # only dirs that really are build output
+      case "$n" in   # only folders that really are build output
         node_modules|.next) [ -f "$p/package.json" ] || continue ;;
         target) [ -f "$p/Cargo.toml" ] || continue ;;
       esac
       case "$p" in */node_modules/*) continue ;; esac
       recent=$(find "$p" -maxdepth 3 -type f -mtime -"$AGE" -not -path '*/node_modules/*' -not -path '*/target/*' \
                -not -path '*/.next/*' -not -path '*/.git/*' -not -path '*/__pycache__/*' -print -quit 2>/dev/null)
-      [ -z "$recent" ] && echo "$d"
+      [ -z "$recent" ] && printf '%s\n' "$d"
     done
-  done >> "$TMPD/artifacts"
+  done
 }
-size_projects()  { find_artifacts; kb_list "$TMPD/artifacts"; }
-clean_projects() { find_artifacts; while IFS= read -r d; do rm -rf "${d:?}"; done < "$TMPD/artifacts"; }
-show_projects() {
-  [ -s "$TMPD/artifacts" ] || return
-  tr '\n' '\0' < "$TMPD/artifacts" | xargs -0 du -sh 2>/dev/null | sort -rh | sed "s|$HOME|~|; s/^/      /"
+size_projects()  { kb_list "$(lst projects gen_artifacts)"; }
+clean_projects() { local d; while IFS= read -r d; do [ -n "$d" ] && rm -rf "$d"; done < "$(lst projects gen_artifacts)"; return 0; }
+
+gen_downloads() {
+  local f
+  find "$HOME/Downloads" -mindepth 1 -maxdepth 1 ! -name '.*' -mtime +"$AGE" \
+    ! \( -iname '*.dmg' -o -iname '*.pkg' -o -iname '*.mpkg' -o -iname '*.iso' \) 2>/dev/null |
+  while IFS= read -r f; do   # skip folders with anything recent inside
+    [ -d "$f" ] && [ -n "$(find "$f" -mtime -"$AGE" -print -quit 2>/dev/null)" ] && continue
+    printf '%s\n' "$f"
+  done
+}
+size_downloads()  { kb_list "$(lst downloads gen_downloads)"; }
+clean_downloads() { trash_list "$(lst downloads gen_downloads)"; }
+
+shot_dir() {
+  local d; d=$(defaults read com.apple.screencapture location 2>/dev/null); d="${d/#\~/$HOME}"
+  [ -d "$d" ] || d="$HOME/Desktop"; printf '%s' "$d"
+}
+gen_screenshots() {
+  find "$(shot_dir)" -maxdepth 1 -type f \( -name 'Screenshot *' -o -name 'Screen Shot *' -o -name 'Screen Recording *' \) -mtime +"$AGE"
+}
+size_screenshots()  { kb_list "$(lst screenshots gen_screenshots)"; }
+clean_screenshots() { trash_list "$(lst screenshots gen_screenshots)"; }
+
+size_get() { local v; v=$(cat "$TMPD/size.$1" 2>/dev/null); case "$v" in ''|*[!0-9]*) echo 0 ;; *) echo "$v" ;; esac; }
+
+# ═══════════════════════════ scanning & cleaning ═══════════════════════════
+# scan_live CAT... : measure every category in parallel with a live checklist.
+scan_live() {
+  local -a cats T S
+  local n=$# i c spin=0 pending first=1 tmp out hdr
+  cats=("$@")
+  rm -f "$TMPD"/list.* "$TMPD"/size.*
+  for ((i = 0; i < n; i++)); do
+    c=${cats[i]}
+    ( v=$("size_$c" 2>/dev/null); printf '%s\n' "${v:-0}" > "$TMPD/size.$c.tmp"; mv "$TMPD/size.$c.tmp" "$TMPD/size.$c" ) &
+    fit tmp "$(cat_title "$c")" 28; T[i]=$tmp
+  done
+  if [ "$LIVE" = 1 ]; then
+    cursor_off
+    while :; do
+      pending=0; out=""
+      for ((i = 0; i < n; i++)); do
+        c=${cats[i]}
+        if [ -z "${S[i]}" ] && [ -f "$TMPD/size.$c" ]; then S[i]=$(human "$(size_get "$c")"); fi
+        if [ -n "${S[i]}" ]; then out="$out  ${G}✓${N} ${T[i]}  ${GR}${S[i]}${N}${EL}"$'\n'
+        else pending=$((pending + 1)); out="$out  ${ACC}${SPIN[spin % 10]}${N} ${T[i]}  ${GR}scanning…${N}${EL}"$'\n'; fi
+      done
+      hdr="  ${ACC}${SPIN[spin % 10]}${N} ${B}Scanning your Mac${N}  ${GR}$((n - pending))/${n}${N}${EL}"$'\n'
+      [ $first = 1 ] || printf '\033[%dA' $((n + 1))
+      first=0
+      printf '%s%s' "$hdr" "$out"
+      [ $pending -eq 0 ] && break
+      spin=$((spin + 1)); sleep 0.08
+    done
+    printf '\033[%dA\033[J' $((n + 1))   # erase the checklist; callers show the results
+    printf '  %s✓%s Scanned %d categories\n' "$G" "$N" "$n"
+    cursor_on
+  fi
+  wait
 }
 
-# ───────────────────────── option parsing ─────────────────────────
-YES=0; AGE=30; ONLY=""; SKIP=""; WITH_PROJECTS=0; DRY=0
-MIN_MB=1; DO_TRASH=0; REPORT=""; DIRS=()
-
-valid_cat() { case " $ALL_CATS " in *" $1 "*) return 0 ;; esac; return 1; }
-check_cats() {
-  local c; for c in $(echo "$1" | tr ',' ' '); do valid_cat "$c" || die "unknown category '$c' (see '$PROG list')"; done
+# run_clean CAT... : clean with a live progress list, then summarize and record history.
+run_clean() {
+  local -a cats ST T H
+  local n=$# i c rc pid spin=0 first=1 done_kb=0 trashed_kb=0 failed=0 before after kb tmp
+  cats=("$@")
+  for ((i = 0; i < n; i++)); do
+    ST[i]=0; fit tmp "$(cat_title "${cats[i]}")" 28; T[i]=$tmp
+    printf -v tmp '%9s' "$(human "$(size_get "${cats[i]}")")"; H[i]=$tmp
+  done
+  _draw_run() {
+    local j icon k=0 extra out=""
+    for ((j = 0; j < n; j++)); do
+      extra=""
+      case ${ST[j]} in
+        0) icon="${GR}·${N}" ;;
+        1) icon="${ACC}${SPIN[spin % 10]}${N}" ;;
+        2) icon="${G}✓${N}"; k=$((k + 1)) ;;
+        3) icon="${R}✗${N}"; k=$((k + 1)); extra="  ${R}$(head -1 "$TMPD/clean.${cats[j]}.log" 2>/dev/null)${N}" ;;
+      esac
+      out="$out  $icon ${T[j]}  ${GR}${H[j]}${N}$extra${EL}"$'\n'
+    done
+    out="$out${EL}"$'\n'"  $(bar $k $n 30 "$G")  ${B}$k/$n${N}${EL}"$'\n'
+    [ $first = 1 ] || printf '\033[%dA' $((n + 2))
+    first=0
+    printf '%s' "$out"
+  }
+  before=$(free_kb)
+  say ""
+  [ "$DRY_RUN" = 1 ] && say "  ${Y}${B}Dry run${N}${Y} — nothing will actually be deleted${N}"
+  say "  ${B}Cleaning…${N}"
+  cursor_off
+  for ((i = 0; i < n; i++)); do
+    c=${cats[i]}; ST[i]=1
+    if [ "$DRY_RUN" = 1 ]; then sleep 0.3 &
+    else ( "clean_$c" ) > "$TMPD/clean.$c.log" 2>&1 & fi
+    pid=$!
+    if [ "$LIVE" = 1 ]; then
+      while kill -0 $pid 2>/dev/null; do _draw_run; spin=$((spin + 1)); sleep 0.08; done
+    fi
+    wait $pid; rc=$?
+    kb=$(size_get "$c")
+    if [ $rc -eq 0 ]; then
+      ST[i]=2
+      if in_list "$c" "$TRASH_CATS"; then trashed_kb=$((trashed_kb + kb)); else done_kb=$((done_kb + kb)); fi
+      [ "$LIVE" = 1 ] || say "  ✓ $(cat_title "$c")  $(human "$kb")"
+    else
+      ST[i]=3; failed=$((failed + 1))
+      [ "$LIVE" = 1 ] || say "  ✗ $(cat_title "$c")  $(head -1 "$TMPD/clean.$c.log" 2>/dev/null)"
+    fi
+  done
+  [ "$LIVE" = 1 ] && _draw_run
+  cursor_on
+  after=$(free_kb)
+  say ""
+  if [ "$DRY_RUN" = 1 ]; then
+    box "Dry run — would free about $(human $done_kb)" "Nothing was deleted"
+  else
+    box "✓ Cleaned $(human $done_kb)" "Free space  $(human "$before")  →  $(human "$after")"
+    if [ $((done_kb + trashed_kb)) -gt 0 ]; then
+      local joined; joined=$(printf '%s,' "${cats[@]}"); record_history $((done_kb + trashed_kb)) "${joined%,}"
+    fi
+  fi
+  [ $failed -gt 0 ] && say "  ${Y}$failed item(s) couldn't be cleaned — see the ✗ lines above.${N}"
+  [ "$NOTIFY" = 1 ] && notify "Freed $(human $done_kb)$([ $failed -gt 0 ] && echo " · $failed failed")"
+  if [ $trashed_kb -gt 0 ]; then
+    if [ "$DRY_RUN" = 1 ]; then say "  ${CY}↪${N} $(human $trashed_kb) would be moved to the Trash."
+    else say "  ${CY}↪${N} $(human $trashed_kb) was moved to the Trash."; fi
+    [ "$YES" = 1 ] || offer_empty_trash
+  fi
+  return 0
 }
+
+offer_empty_trash() {
+  local kb; kb=$(size_trash)
+  [ "$kb" -gt 0 ] || return 0
+  ask_yn "Empty the Trash now to free $(human "$kb")? This permanently deletes everything in it." || return 0
+  if [ "$DRY_RUN" = 1 ]; then say "  ${Y}Dry run — the Trash was not emptied.${N}"; return 0; fi
+  local msg
+  if msg=$(clean_trash); then say "  ${G}✓${N} Trash emptied — freed $(human "$kb")"; record_history "$kb" trash
+  else say "  ${R}✗${N} $msg"; fi
+}
+
+record_history() {   # KB CATS
+  mkdir -p "$STATE_DIR"
+  printf '%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M')" "$1" "$RUNMODE" "$2" >> "$HISTORY"
+}
+
+# smart_clean SCAN_LIST PRESELECTED_LIST
+smart_clean() {
+  local list="$1" presel="$2" c i kb total=0
+  local -a chosen=()
+  scan_live $list
+  P_LABEL=(); P_KB=(); P_DESC=(); P_SEL=(); P_CAT=()
+  for c in $list; do
+    kb=$(size_get "$c"); [ "$kb" -gt 0 ] || continue
+    P_CAT+=("$c"); P_LABEL+=("$(cat_title "$c")"); P_KB+=("$kb"); P_DESC+=("$(cat_desc "$c")")
+    if in_list "$c" "$presel"; then P_SEL+=(1); else P_SEL+=(0); fi
+  done
+  if [ ${#P_CAT[@]} -eq 0 ]; then say ""; say "  ${G}✓${N} Nothing to clean — your Mac is already tidy."; return 0; fi
+  if [ "$YES" != 1 ]; then
+    say ""
+    picker "Choose what to clean" 28 || { say "  Nothing was deleted."; return 1; }
+  fi
+  for ((i = 0; i < ${#P_CAT[@]}; i++)); do
+    [ "${P_SEL[i]}" = 1 ] && { chosen+=("${P_CAT[i]}"); total=$((total + P_KB[i])); }
+  done
+  [ ${#chosen[@]} -eq 0 ] && { say "  Nothing selected — nothing was deleted."; return 0; }
+  if [ "$YES" != 1 ]; then
+    for c in "${chosen[@]}"; do in_list "$c" "trash" && say "  ${Y}!${N} ${GR}The Trash will be emptied permanently.${N}"; done
+    ask_yn "Clean ${#chosen[@]} item(s) and free about $(human $total)?" || { say "  Nothing was deleted."; return 1; }
+  fi
+  run_clean "${chosen[@]}"
+}
+
+# ═══════════════════════════ duplicates & large files ═══════════════════════════
+gen_dupes() {   # MIN_MB DIR...
+  local min=$1 d blocks; shift
+  blocks=$((min * 2048 - 1)); [ "$min" -lt 1 ] && blocks=0
+  for d in "$@"; do
+    find "$d" -type f -size +"$blocks" -not -name '.*' \
+      -not -path '*.photoslibrary/*' -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*.app/*' \
+      -exec stat -f '%z%t%m%t%N' {} + 2>/dev/null
+  done > "$TMPD/files"
+  awk -F'\t' '{c[$1]++; l[NR]=$0; s[NR]=$1} END{for(i=1;i<=NR;i++) if(c[s[i]]>1) print l[i]}' "$TMPD/files" |
+  while IFS=$'\t' read -r size mtime path; do
+    h=$(shasum -a 256 "$path" 2>/dev/null | cut -d' ' -f1) && [ -n "$h" ] && printf '%s\t%s\t%s\t%s\n' "$h" "$mtime" "$size" "$path"
+  done | sort -t$'\t' -k1,1 -k2,2n > "$TMPD/hashed"
+  # In each set of identical files the oldest is kept: output SIZE \t DUPLICATE \t KEPT
+  awk -F'\t' '$1==prev{print $3"\t"$4"\t"keep} $1!=prev{prev=$1; keep=$4}' "$TMPD/hashed" > "$TMPD/dups"
+}
+
+gen_big() {   # DIR MIN_MB LIMIT
+  local dir="$1"
+  find "$dir" -xdev \( \( -name '.*' ! -path "$dir" \) -o -path "$HOME/Library" -o -name '*.app' \
+    -o -name '*.photoslibrary' -o -name '*.musiclibrary' -o -name node_modules \) -prune \
+    -o -type f -size +"$2"M -exec stat -f '%z%t%m%t%N' {} + 2>/dev/null | sort -t$'\t' -k1,1rn | head -n "$3" > "$TMPD/big"
+}
+
+# trash_picked: move the selected P_PATH entries to the Trash, then offer to empty it.
+trash_picked() {
+  local i cnt=0 kb=0
+  for ((i = 0; i < ${#P_PATH[@]}; i++)); do [ "${P_SEL[i]}" = 1 ] && { cnt=$((cnt + 1)); kb=$((kb + P_KB[i])); }; done
+  [ $cnt -eq 0 ] && { say "  Nothing selected — nothing was moved."; return 0; }
+  if [ "$YES" != 1 ]; then ask_yn "Move $cnt file(s) ($(human $kb)) to the Trash?" || { say "  Nothing was moved."; return 0; }; fi
+  for ((i = 0; i < ${#P_PATH[@]}; i++)); do [ "${P_SEL[i]}" = 1 ] && [ -e "${P_PATH[i]}" ] && to_trash "${P_PATH[i]}"; done
+  if [ "$DRY_RUN" = 1 ]; then say "  ${Y}Dry run — would have moved $cnt file(s) to the Trash.${N}"
+  else say "  ${G}✓${N} Moved ${B}$cnt${N} file(s), $(human $kb), to the Trash."; fi
+  [ "$YES" = 1 ] || offer_empty_trash
+}
+
+# ═══════════════════════════ option parsing ═══════════════════════════
+YES=0; AGE=30; ONLY=""; SKIP=""; WITH_PROJECTS=0; DRY_RUN=0; MIN_MB=""; DO_TRASH=0; REPORT=""
+LIMIT=25; FREQ=weekly; NOTIFY=0; RUNMODE=manual; CLEAR=0; POS=()
+
+valid_cat() { in_list "$1" "$ALL_CATS"; }
+check_cats() { local c; for c in $(echo "$1" | tr ',' ' '); do valid_cat "$c" || die "unknown category '$c' (see '$PROG list')"; done; }
 need_arg() { [ $# -ge 2 ] && [ -n "$2" ] || die "option $1 needs a value"; }
 is_num()   { case "$1" in ''|*[!0-9]*) return 1 ;; esac; return 0; }
 
@@ -170,165 +616,271 @@ parse_opts() {
   while [ $# -gt 0 ]; do
     case "$1" in
       -y|--yes)       YES=1 ;;
-      -n|--dry-run)   DRY=1 ;;
+      -n|--dry-run)   DRY_RUN=1 ;;
       -p|--projects)  WITH_PROJECTS=1 ;;
       -a|--age)       need_arg "$@"; is_num "$2" || die "--age needs a number of days"; AGE="$2"; shift ;;
       -o|--only)      need_arg "$@"; check_cats "$2"; ONLY="$2"; shift ;;
       -s|--skip)      need_arg "$@"; check_cats "$2"; SKIP="$2"; shift ;;
       -m|--min-size)  need_arg "$@"; is_num "$2" || die "--min-size needs a number of MB"; MIN_MB="$2"; shift ;;
+      -l|--limit)     need_arg "$@"; is_num "$2" || die "--limit needs a number"; LIMIT="$2"; shift ;;
       -t|--trash)     DO_TRASH=1 ;;
       -r|--report)    need_arg "$@"; REPORT="$2"; shift ;;
-      --no-color)     no_color ;;
+      --weekly)       FREQ=weekly ;;
+      --monthly)      FREQ=monthly ;;
+      --notify)       NOTIFY=1 ;;
+      --auto)         YES=1; NOTIFY=1; RUNMODE=auto ;;
+      --clear)        CLEAR=1 ;;
+      --no-color)     ;;
       -h|--help)      help_cmd "$CMD"; exit 0 ;;
       -*)             die "unknown option '$1' (see '$PROG $CMD --help')" ;;
-      *)              [ "$CMD" = dupes ] || die "unexpected argument '$1'"; DIRS+=("$1") ;;
+      *)              POS+=("$1") ;;
     esac
     shift
   done
 }
 
-selected_cats() {
-  local list c
-  if [ -n "$ONLY" ]; then list=$(echo "$ONLY" | tr ',' ' ')
-  else list="$DEFAULT_CATS"; [ "$WITH_PROJECTS" = 1 ] && list="$list projects"; fi
-  for c in $list; do
-    case ",$SKIP," in *",$c,"*) continue ;; esac
-    echo "$c"
-  done
-}
-
-confirm() {
-  [ "$YES" = 1 ] && return 0
-  [ -r /dev/tty ] || die "not running in a terminal; pass --yes to clean without asking"
-  printf '    Clean this? [y/N] '; local a; read -r a </dev/tty
-  [ "$a" = y ] || [ "$a" = Y ]
-}
-
-# ───────────────────────── commands ─────────────────────────
-cmd_scan() {
-  local c kb total=0 n=0
-  bold "Scanning… (nothing will be deleted)"
-  say "Free space: $(human "$(free_kb)")"; say
-  printf '%s  %-11s %10s  %s%s\n' "$B" "CATEGORY" "SIZE" "DESCRIPTION" "$N"
-  for c in $(selected_cats); do
-    kb=$("size_$c"); kb=${kb:-0}
-    if [ "$kb" -gt 0 ]; then
-      printf '  %s%-11s%s %10s  %s\n' "$C" "$c" "$N" "$(human "$kb")" "$(desc "$c")"
-      [ "$c" = projects ] && show_projects
-      total=$((total + kb)); n=$((n + 1))
+# Sets LIST (categories to scan) and PRESEL (checked by default), in canonical order.
+build_lists() {
+  local c only skip; only=$(echo "$ONLY" | tr ',' ' '); skip=$(echo "$SKIP" | tr ',' ' ')
+  LIST=""; PRESEL=""
+  for c in $ALL_CATS; do
+    in_list "$c" "$skip" && continue
+    if [ -n "$ONLY" ]; then in_list "$c" "$only" && { LIST="$LIST $c"; PRESEL="$PRESEL $c"; }
+    else
+      LIST="$LIST $c"
+      { in_list "$c" "$DEFAULT_CATS" || { [ "$c" = projects ] && [ "$WITH_PROJECTS" = 1 ]; }; } && PRESEL="$PRESEL $c"
     fi
   done
-  [ "$n" = 0 ] && say "  Nothing to clean."
-  say
-  bold "Reclaimable: $(human "$total")"
-  [ "$total" -gt 0 ] && dim "Run '$PROG clean' to clean (asks before each category)."
-  case " $(selected_cats | tr '\n' ' ') " in *" projects "*) ;; *) [ -z "$ONLY" ] && dim "Add --projects to include build output from inactive projects." ;; esac
-  return 0
+}
+
+# ═══════════════════════════ commands ═══════════════════════════
+cmd_scan() {
+  build_lists
+  title_line "Scan"
+  gauge; say ""
+  scan_live $LIST
+  local c kb max=0 def=0 all=0 mark lab sz desc cols dw
+  cols=$(tput cols 2>/dev/null || echo 100); dw=$((cols - 60))
+  for c in $LIST; do kb=$(size_get "$c"); [ "$kb" -gt 0 ] && printf '%s\t%s\n' "$kb" "$c"; done | sort -rn > "$TMPD/rows"
+  say ""
+  if [ ! -s "$TMPD/rows" ]; then say "  ${G}✓${N} Nothing to clean — your Mac is already tidy."; return 0; fi
+  max=$(head -1 "$TMPD/rows" | cut -f1)
+  while IFS=$'\t' read -r kb c; do
+    if in_list "$c" "$PRESEL"; then mark="${G}●${N}"; def=$((def + kb)); else mark="${GR}○${N}"; fi
+    all=$((all + kb))
+    fit lab "$(cat_title "$c")" 28; printf -v sz '%9s' "$(human "$kb")"; fit desc "$(cat_desc "$c")" "$dw"
+    printf '  %s %s  %s%s%s  %s  %s%s%s\n' "$mark" "$lab" "$B" "$sz" "$N" "$(bar "$kb" "$max" 14)" "$GR" "$desc" "$N"
+  done < "$TMPD/rows"
+  say ""
+  say "  ${B}Reclaimable${N}  ${G}${B}$(human $def)${N} by default ${GR}(●)${N}  ${GR}·  $(human $all) including opt-in items (○)${N}"
+  say "  ${GR}Run '$PROG clean' to pick what to remove.${N}"
 }
 
 cmd_clean() {
-  [ "$DRY" = 1 ] && { cmd_scan; return; }
-  local c kb before after done_kb=0
-  before=$(free_kb)
-  bold "Cleaning$([ "$YES" = 1 ] && echo ' (no prompts)')…"
-  say "Free space: $(human "$before")"
-  for c in $(selected_cats); do
-    kb=$("size_$c"); kb=${kb:-0}
-    [ "$kb" -gt 0 ] || continue
-    say; printf '%s▸ %s%s — %s\n' "$B" "$c" "$N" "$(human "$kb")"
-    dim "    $(desc "$c")"
-    [ "$c" = projects ] && show_projects
-    if confirm; then
-      if "clean_$c"; then printf '    %s✓ cleaned%s\n' "$G" "$N"; done_kb=$((done_kb + kb)); fi
-    else say "    skipped"; fi
-  done
-  after=$(free_kb)
-  say; bold "Done. Free space: $(human "$before") → $(human "$after") (+$(human $(( after > before ? after - before : 0 ))))"
-  case " $(selected_cats | tr '\n' ' ') " in
-    *" installers "*) [ -s "$TMPD/installers" ] && dim "Installers were moved to the Trash; empty it to free that space." ;;
-  esac
-  return 0
+  build_lists
+  if [ "$YES" = 1 ]; then LIST="$PRESEL"
+  else need_tty "not running in a terminal — pass --yes to clean without the picker"; fi
+  if [ "$RUNMODE" = auto ]; then say "── macclean automatic cleanup · $(date '+%Y-%m-%d %H:%M') ──"; else title_line "Clean"; gauge; say ""; fi
+  smart_clean "$LIST" "$PRESEL"
 }
 
 cmd_dupes() {
-  [ ${#DIRS[@]} -eq 0 ] && DIRS=("${DUP_DIRS[@]}")
-  local d min_blocks=$((MIN_MB * 2048 - 1))
-  [ "$MIN_MB" -lt 1 ] && min_blocks=0
-  for d in "${DIRS[@]}"; do [ -d "$d" ] || die "not a directory: $d"; done
-  bold "Looking for duplicate files ≥ ${MIN_MB} MB in:"
-  for d in "${DIRS[@]}"; do say "  ${d/#$HOME/~}"; done
-
-  for d in "${DIRS[@]}"; do
-    find "$d" -type f -size +"$min_blocks" -not -name '.*' \
-      -not -path '*.photoslibrary/*' -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*.app/*' \
-      -exec stat -f '%z%t%m%t%N' {} + 2>/dev/null
-  done > "$TMPD/files"
-  # Hash only files that share a size with another file.
-  awk -F'\t' '{c[$1]++; l[NR]=$0; s[NR]=$1} END{for(i=1;i<=NR;i++) if(c[s[i]]>1) print l[i]}' "$TMPD/files" |
-  while IFS=$'\t' read -r size mtime path; do
-    h=$(shasum -a 256 "$path" 2>/dev/null | cut -d' ' -f1) && [ -n "$h" ] && printf '%s\t%s\t%s\t%s\n' "$h" "$mtime" "$size" "$path"
-  done | sort -t$'\t' -k1,1 -k2,2n > "$TMPD/hashed"
-  # Oldest file in each identical group is kept; the rest are duplicates.
-  awk -F'\t' '$1==prev{print $3"\t"$4"\t"keep} $1!=prev{prev=$1; keep=$4}' "$TMPD/hashed" > "$TMPD/dups"
-
-  say
-  if [ ! -s "$TMPD/dups" ]; then say "No duplicates found."; return 0; fi
-  local count kb; count=$(wc -l < "$TMPD/dups" | tr -d ' ')
+  local -a dirs; local d min=${MIN_MB:-1} count kb i lw
+  if [ ${#POS[@]} -gt 0 ]; then dirs=("${POS[@]}"); else dirs=("${DUP_DIRS[@]}"); fi
+  for d in "${dirs[@]}"; do [ -d "$d" ] || die "not a directory: $d"; done
+  title_line "Duplicates"
+  say "  Looking in $(for d in "${dirs[@]}"; do printf '%s%s%s  ' "$CY" "$(tilde "$d")" "$N"; done)${GR}(files ≥ ${min} MB)${N}"
+  run_spin "Comparing files…" gen_dupes "$min" "${dirs[@]}"
+  if [ ! -s "$TMPD/dups" ]; then say "  ${G}✓${N} No duplicates found."; return 0; fi
+  count=$(wc -l < "$TMPD/dups" | tr -d ' ')
   kb=$(awk -F'\t' '{s+=$1} END{printf "%d", s/1024}' "$TMPD/dups")
-  awk -F'\t' -v h="$HOME" '{d=$2; k=$3; sub("^"h,"~",d); sub("^"h,"~",k); printf "  %s\n    %s= same as %s%s\n", d, "'"$D"'", k, "'"$N"'"}' "$TMPD/dups"
-  say; bold "$count duplicate file(s), $(human "$kb")"
+  say "  ${G}✓${N} Found ${B}$count${N} duplicate file(s) using ${B}$(human "$kb")${N}"
   if [ -n "$REPORT" ]; then
     awk -F'\t' '{printf "DUPLICATE: %s\n     KEEPS: %s\n\n", $2, $3}' "$TMPD/dups" > "$REPORT"
-    say "Report written to $REPORT"
+    say "  ${GR}Report written to $REPORT${N}"
   fi
+  P_LABEL=(); P_KB=(); P_DESC=(); P_SEL=(); P_PATH=()
+  while IFS=$'\t' read -r size dup keep; do
+    P_PATH+=("$dup"); P_LABEL+=("$(tilde "$dup")"); P_KB+=($((size / 1024))); P_DESC+=("same as $(tilde "$keep")"); P_SEL+=(1)
+  done < "$TMPD/dups"
   if [ "$DO_TRASH" = 1 ]; then
-    say "Move the duplicates above to the Trash (the oldest copy of each is kept)?"
-    if confirm; then
-      while IFS=$'\t' read -r _ dup _; do [ -f "$dup" ] && to_trash "$dup"; done < "$TMPD/dups"
-      printf '%s✓ Moved %s file(s) to the Trash.%s\n' "$G" "$count" "$N"
-    else say "Nothing moved."; fi
+    if [ "$YES" != 1 ]; then
+      need_tty "not running in a terminal — pass --yes to move every duplicate to the Trash"
+      lw=$(( $(tput cols) - 70 )); [ $lw -lt 24 ] && lw=24; [ $lw -gt 70 ] && lw=70
+      say ""; picker "Duplicates to move to the Trash (oldest copy is kept)" "$lw" end || { say "  Nothing was moved."; return 0; }
+    fi
+    trash_picked
   else
-    dim "Run '$PROG dupes --trash' to move them to the Trash (oldest copy kept)."
+    say ""
+    for ((i = 0; i < ${#P_PATH[@]}; i++)); do
+      printf '  %s%9s%s  %s\n  %s           ↳ same as %s%s\n' "$B" "$(human "${P_KB[i]}")" "$N" "${P_LABEL[i]}" "$GR" "${P_DESC[i]#same as }" "$N"
+    done
+    say ""; say "  ${GR}Run '$PROG dupes --trash' to choose which ones to move to the Trash.${N}"
   fi
+}
+
+cmd_big() {
+  local dir="${POS[0]:-$HOME}" min=${MIN_MB:-200} i lw max cols
+  [ -d "$dir" ] || die "not a directory: $dir"
+  dir=$(cd "$dir" && pwd)
+  title_line "Large files"
+  run_spin "Searching $(tilde "$dir") for files over $min MB…" gen_big "$dir" "$min" "$LIMIT"
+  if [ ! -s "$TMPD/big" ]; then say "  ${G}✓${N} No files over $min MB in $(tilde "$dir")."; return 0; fi
+  P_LABEL=(); P_KB=(); P_DESC=(); P_SEL=(); P_PATH=()
+  while IFS=$'\t' read -r size mtime path; do
+    P_PATH+=("$path"); P_LABEL+=("$(tilde "$path")"); P_KB+=($((size / 1024)))
+    P_DESC+=("modified $(date -r "$mtime" '+%b %-d, %Y')"); P_SEL+=(0)
+  done < "$TMPD/big"
+  say "  ${G}✓${N} The ${B}${#P_PATH[@]}${N} largest files over $min MB in $(tilde "$dir")"
+  cols=$(tput cols 2>/dev/null || echo 100)
+  if [ "$DO_TRASH" = 1 ]; then
+    need_tty "choosing files needs a terminal"
+    lw=$((cols - 60)); [ $lw -lt 24 ] && lw=24; [ $lw -gt 80 ] && lw=80
+    say ""; picker "Files to move to the Trash" "$lw" end || { say "  Nothing was moved."; return 0; }
+    trash_picked
+  else
+    say ""; max=${P_KB[0]}
+    lw=$((cols - 50)); [ $lw -lt 24 ] && lw=24
+    for ((i = 0; i < ${#P_PATH[@]}; i++)); do
+      local lab sz; fit_end lab "${P_LABEL[i]}" "$lw"; printf -v sz '%9s' "$(human "${P_KB[i]}")"
+      printf '  %s%2d%s  %s%s%s  %s  %s\n' "$GR" $((i + 1)) "$N" "$B" "$sz" "$N" "$(bar "${P_KB[i]}" "$max" 12)" "$lab"
+    done
+    say ""; say "  ${GR}Run '$PROG big --trash' to choose files to move to the Trash.${N}"
+  fi
+}
+
+gen_top() {
+  { du -sk "$HOME"/* "$HOME"/.[!.]* 2>/dev/null; [ -n "$UCACHE" ] && du -sk "$UCACHE" 2>/dev/null; } |
+    awk -F'\t' '!seen[$2]++' | sort -rn | head -12 > "$TMPD/top"
+}
+cmd_status() {
+  title_line "Disk overview"
+  gauge; say ""
+  run_spin "Measuring the folders in your home…" gen_top
+  say "  ${B}Biggest folders${N}"
+  local kb path max lab sz snaps ios colima
+  max=$(head -1 "$TMPD/top" | cut -f1)
+  while IFS=$'\t' read -r kb path; do
+    case "$path" in /var/folders/*|/private/var/folders/*) lab="System cache folder (/var/folders)" ;; *) lab="$(tilde "$path")" ;; esac
+    printf -v sz '%9s' "$(human "$kb")"
+    printf '  %s%s%s  %s  %s\n' "$B" "$sz" "$N" "$(bar "$kb" "$max" 20)" "$lab"
+  done < "$TMPD/top"
+  say ""
+  # Things worth knowing about that macclean doesn't delete automatically.
+  snaps=$(tmutil listlocalsnapshots / 2>/dev/null | grep -c 'com.apple')
+  [ "${snaps:-0}" -gt 0 ] && say "  ${Y}!${N} $snaps local Time Machine snapshot(s). Free them with: ${CY}sudo tmutil thinlocalsnapshots / 999999999999 4${N}"
+  ios=$(kb_of "$HOME/Library/Application Support/MobileSync/Backup")
+  [ "$ios" -gt 1048576 ] && say "  ${Y}!${N} iPhone/iPad backups use $(human "$ios"). Manage them in Finder › your device › Manage Backups."
+  colima=$(kb_of "$HOME/.colima")
+  [ "$colima" -gt 10485760 ] && say "  ${Y}!${N} The Colima (Docker) disk uses $(human "$colima"). Remove unused images with ${CY}docker image ls${N} / ${CY}docker rmi${N}."
+  say "  ${GR}Run '$PROG scan' to see what can be cleaned safely.${N}"
 }
 
 cmd_list() {
-  bold "Categories"
-  local c mark
+  title_line "Categories"
+  local c mark lab
   for c in $ALL_CATS; do
-    case " $DEFAULT_CATS " in *" $c "*) mark=" " ;; *) mark="*" ;; esac
-    printf '  %s%-11s%s%s %s\n' "$C" "$c" "$N" "$mark" "$(desc "$c")"
+    if in_list "$c" "$DEFAULT_CATS"; then mark="${G}●${N}"; else mark="${GR}○${N}"; fi
+    fit lab "$c" 12
+    printf '  %s %s%s%s %s%s%s\n' "$mark" "$CY" "$lab" "$N" "$B" "$(cat_title "$c")" "$N"
+    printf '                 %s%s%s\n' "$GR" "$(cat_desc "$c")" "$N"
   done
-  say; dim "* not included by default — add --projects or use --only projects"
+  say ""; say "  ${G}●${N} checked by default   ${GR}○${N} opt-in: tick it in the picker, or use --only / --projects"
 }
 
-cmd_status() {
-  bold "Disk"
-  df -H "$HOME" | awk 'NR==2{printf "  Size %s   Used %s   Free %s   (%s full)\n", $2, $3, $4, $5}'
-  say; bold "Biggest folders in your home (this can take a moment)"
-  { du -sk "$HOME"/* "$HOME"/.[!.]* 2>/dev/null; [ -n "$UCACHE" ] && du -sk "$UCACHE" 2>/dev/null; } |
-    sort -rn | head -12 | while read -r kb path; do
-      printf '  %10s  %s\n' "$(human "$kb")" "${path/#$HOME/~}"
-    done
-  say; dim "Run '$PROG scan' to see what can be cleaned safely."
+hist_total() { [ -s "$HISTORY" ] && awk -F'\t' '{s+=$2} END{print s+0}' "$HISTORY" || echo 0; }
+cmd_history() {
+  title_line "History"
+  if [ "$CLEAR" = 1 ]; then rm -f "$HISTORY"; say "  ${G}✓${N} History cleared."; return 0; fi
+  [ -s "$HISTORY" ] || { say "  No cleanups recorded yet. Space you free with macclean will show up here."; return 0; }
+  local count since max when kb mode cats sz c
+  count=$(wc -l < "$HISTORY" | tr -d ' '); since=$(head -1 "$HISTORY" | cut -f1 | cut -d' ' -f1)
+  box "Total freed: $(human "$(hist_total)")" "$count cleanup(s) since $since"
+  say ""; say "  ${B}Recent cleanups${N}"
+  max=$(tail -n 12 "$HISTORY" | awk -F'\t' '$2>m{m=$2} END{print m+0}')
+  tail -r -n 12 "$HISTORY" | while IFS=$'\t' read -r when kb mode cats; do
+    printf -v sz '%9s' "$(human "$kb")"
+    fit c "$(echo "$cats" | tr ',' ' ')" 40
+    [ "$mode" = auto ] && mode="${CY}auto${N}  " || mode="${GR}manual${N}"
+    printf '  %s%s%s  %s%s%s  %s  %s  %s%s%s\n' "$GR" "$when" "$N" "$B" "$sz" "$N" "$(bar "$kb" "$max" 12 "$G")" "$mode" "$GR" "$c" "$N"
+  done
+}
+
+sched_freq() { plutil -extract StartCalendarInterval.Day raw "$PLIST" >/dev/null 2>&1 && echo monthly || echo weekly; }
+sched_when() { [ "$1" = monthly ] && echo "on the 1st of every month at 11:00" || echo "every Sunday at 11:00"; }
+cmd_schedule() {
+  local sub="${POS[0]:-status}" cats interval esc_path
+  title_line "Automatic cleanup"
+  case "$sub" in
+    on)
+      cats="${ONLY:-$SCHEDULE_CATS}"
+      if [ "$FREQ" = monthly ]; then interval="<key>Day</key><integer>1</integer>"; else interval="<key>Weekday</key><integer>0</integer>"; fi
+      esc_path=$(printf '%s' "$PATH" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+      mkdir -p "$STATE_DIR" "$(dirname "$PLIST")"
+      cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$AGENT</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string><string>$SELF</string><string>clean</string>
+    <string>--auto</string><string>--only</string><string>$cats</string><string>--no-color</string>
+  </array>
+  <key>StartCalendarInterval</key><dict>$interval<key>Hour</key><integer>11</integer><key>Minute</key><integer>0</integer></dict>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>$esc_path</string></dict>
+  <key>StandardOutPath</key><string>$STATE_DIR/auto.log</string>
+  <key>StandardErrorPath</key><string>$STATE_DIR/auto.log</string>
+</dict>
+</plist>
+EOF
+      plutil -lint -s "$PLIST" || die "could not write a valid schedule file"
+      launchctl bootout "gui/$UID/$AGENT" 2>/dev/null
+      launchctl bootstrap "gui/$UID" "$PLIST" 2>/dev/null || die "launchctl couldn't load the schedule"
+      say "  ${G}✓${N} macclean will clean ${B}$(sched_when "$FREQ")${N}"
+      say "    ${GR}Cleans: $(echo "$cats" | tr ',' ' ')${N}"
+      say "    ${GR}If your Mac is asleep then, it runs when it wakes. You'll get a notification.${N}"
+      say "    ${GR}Log: $(tilde "$STATE_DIR/auto.log")  ·  turn off: $PROG schedule off${N}" ;;
+    off)
+      launchctl bootout "gui/$UID/$AGENT" 2>/dev/null
+      if [ -f "$PLIST" ]; then rm -f "$PLIST"; say "  ${G}✓${N} Automatic cleanup turned off."
+      else say "  Automatic cleanup was already off."; fi ;;
+    status)
+      if [ -f "$PLIST" ]; then
+        cats=$(plutil -extract ProgramArguments.5 raw "$PLIST" 2>/dev/null)
+        say "  ${G}●${N} ${B}On${N} — runs $(sched_when "$(sched_freq)")"
+        say "    ${GR}Cleans: $(echo "$cats" | tr ',' ' ')${N}"
+        local last; last=$(awk -F'\t' '$3=="auto"' "$HISTORY" 2>/dev/null | tail -1)
+        [ -n "$last" ] && say "    ${GR}Last run: $(echo "$last" | cut -f1), freed $(human "$(echo "$last" | cut -f2)")${N}"
+      else
+        say "  ${GR}○${N} ${B}Off${N}"
+        say "    ${GR}Turn on with: $PROG schedule on [--weekly|--monthly] [--only CATS]${N}"
+      fi ;;
+    *) die "unknown schedule action '$sub' (use on, off or status)" ;;
+  esac
 }
 
 cmd_completion() {
-  local shell="${1:-zsh}"
-  case "$shell" in
+  case "${1:-zsh}" in
     zsh) cat <<EOF
 #compdef macclean
 _macclean() {
   local -a cmds cats
-  cmds=(scan:'show what can be cleaned' clean:'clean junk files' dupes:'find duplicate files' list:'list categories' status:'disk usage overview' help:'show help' completion:'print shell completion')
+  cmds=(scan:'show what can be cleaned' clean:'pick and clean junk' big:'find large files' dupes:'find duplicate files'
+        status:'disk usage overview' list:'list categories' history:'space freed so far' schedule:'automatic cleanups'
+        completion:'print shell completion' help:'show help')
   cats=(${ALL_CATS})
   if (( CURRENT == 2 )); then _describe 'command' cmds; return; fi
-  _arguments '(-y --yes)'{-y,--yes}'[do not ask]' '(-n --dry-run)'{-n,--dry-run}'[only show]' \\
+  if [[ \$words[2] == schedule && CURRENT == 3 ]]; then _values action on off status; return; fi
+  _arguments '(-y --yes)'{-y,--yes}'[no prompts]' '(-n --dry-run)'{-n,--dry-run}'[simulate, delete nothing]' \\
     '(-p --projects)'{-p,--projects}'[include project build output]' '(-a --age)'{-a,--age}'[age in days]:days:' \\
     '(-o --only)'{-o,--only}'[only these categories]:category:_values -s , category \$cats' \\
     '(-s --skip)'{-s,--skip}'[skip categories]:category:_values -s , category \$cats' \\
-    '(-m --min-size)'{-m,--min-size}'[min size MB]:MB:' '(-t --trash)'{-t,--trash}'[move dupes to Trash]' \\
-    '(-r --report)'{-r,--report}'[report file]:file:_files' '--no-color[no colors]' '(-h --help)'{-h,--help}'[help]' '*:directory:_files -/'
+    '(-m --min-size)'{-m,--min-size}'[minimum size in MB]:MB:' '(-l --limit)'{-l,--limit}'[number of files]:count:' \\
+    '(-t --trash)'{-t,--trash}'[choose files to move to the Trash]' '(-r --report)'{-r,--report}'[report file]:file:_files' \\
+    '--weekly[weekly schedule]' '--monthly[monthly schedule]' '--notify[macOS notification when done]' \\
+    '--clear[clear history]' '--no-color[plain output]' '(-h --help)'{-h,--help}'[help]' '*:directory:_files -/'
 }
 compdef _macclean macclean
 EOF
@@ -336,139 +888,122 @@ EOF
     bash) cat <<EOF
 _macclean() {
   local cur=\${COMP_WORDS[COMP_CWORD]}
-  if [ \$COMP_CWORD -eq 1 ]; then COMPREPLY=(\$(compgen -W "scan clean dupes list status help completion" -- "\$cur")); return; fi
-  COMPREPLY=(\$(compgen -W "--yes --dry-run --projects --age --only --skip --min-size --trash --report --no-color --help ${ALL_CATS}" -- "\$cur"))
+  if [ \$COMP_CWORD -eq 1 ]; then COMPREPLY=(\$(compgen -W "scan clean big dupes status list history schedule completion help" -- "\$cur")); return; fi
+  COMPREPLY=(\$(compgen -W "on off status --yes --dry-run --projects --age --only --skip --min-size --limit --trash --report --weekly --monthly --notify --clear --no-color --help ${ALL_CATS}" -- "\$cur"))
 }
 complete -F _macclean macclean
 EOF
     ;;
-    *) die "unsupported shell '$shell' (use zsh or bash)" ;;
+    *) die "unsupported shell '$1' (use zsh or bash)" ;;
   esac
 }
 
-# ───────────────────────── help ─────────────────────────
+# ═══════════════════════════ help ═══════════════════════════
+H() { printf '%s\n' "$@"; }
 help_cmd() {
+  local h1="${B}" e="${N}" c="${CY}" g="${GR}"
   case "${1:-}" in
-    scan) cat <<EOF
-${B}$PROG scan${N} — show what can be cleaned and how much space it frees. Deletes nothing.
-
-${B}USAGE${N}
-  $PROG scan [options]
-
-${B}OPTIONS${N}
-  -o, --only CATS     Only these categories (comma-separated)
-  -s, --skip CATS     Skip these categories
-  -p, --projects      Include build output from inactive projects
-  -a, --age DAYS      What counts as old/inactive (default: 30)
-      --no-color      Plain output
-  -h, --help          Show this help
-
-${B}EXAMPLES${N}
-  $PROG scan
-  $PROG scan --projects --age 60
-  $PROG scan --only docker,go,npm
-EOF
-    ;;
-    clean) cat <<EOF
-${B}$PROG clean${N} — delete junk files, asking before each category.
-
-${B}USAGE${N}
-  $PROG clean [options]
-
-${B}OPTIONS${N}
-  -y, --yes           Don't ask; clean every selected category
-  -n, --dry-run       Only show what would be cleaned (same as 'scan')
-  -o, --only CATS     Only these categories (comma-separated)
-  -s, --skip CATS     Skip these categories
-  -p, --projects      Also remove build output (node_modules, target/, .next,
-                      __pycache__) from projects untouched for --age days
-  -a, --age DAYS      What counts as old/inactive (default: 30)
-      --no-color      Plain output
-  -h, --help          Show this help
-
-${B}EXAMPLES${N}
-  $PROG clean                      # interactive
-  $PROG clean --only sound,caches  # just these two
-  $PROG clean -y --skip docker,go  # everything except Docker and Go, no prompts
-  $PROG clean --projects --age 90  # include projects idle for 90+ days
-
-See '$PROG list' for the categories.
-EOF
-    ;;
-    dupes) cat <<EOF
-${B}$PROG dupes${N} — find identical files (by SHA-256) and optionally move extras to the Trash.
-
-${B}USAGE${N}
-  $PROG dupes [DIR...] [options]
-
-  With no DIR, searches ~/Downloads, ~/Desktop, ~/Documents and ~/Pictures.
-  In each set of identical files the oldest one is kept.
-
-${B}OPTIONS${N}
-  -m, --min-size MB   Ignore files smaller than this (default: 1)
-  -t, --trash         Move duplicates to the Trash (asks first unless --yes)
-  -y, --yes           Don't ask before moving
-  -r, --report FILE   Write the list of duplicates to FILE
-      --no-color      Plain output
-  -h, --help          Show this help
-
-${B}EXAMPLES${N}
-  $PROG dupes
-  $PROG dupes ~/Movies --min-size 100
-  $PROG dupes --trash
-EOF
-    ;;
-    list)       say "${B}$PROG list${N} — list the cleanup categories and what each one removes." ;;
-    status)     say "${B}$PROG status${N} — show disk usage and the biggest folders in your home directory." ;;
-    completion) say "${B}$PROG completion [zsh|bash]${N} — print shell completion. Add to ~/.zshrc:  eval \"\$($PROG completion zsh)\"" ;;
-    *) cat <<EOF
-${B}$PROG${N} $VERSION — free up disk space on your Mac by removing junk and duplicate files.
-
-${B}USAGE${N}
-  $PROG <command> [options]
-
-${B}COMMANDS${N}
-  scan            Show what can be cleaned and how much space it frees (safe, deletes nothing)
-  clean           Clean junk files, asking before each category
-  dupes [DIR...]  Find duplicate files; --trash moves the extras to the Trash
-  status          Disk usage and the biggest folders in your home directory
-  list            List cleanup categories
-  completion      Print shell completion (zsh or bash)
-  help [COMMAND]  Show help for a command
-
-${B}GLOBAL OPTIONS${N}
-  -h, --help      Show help (use after a command for that command's help)
-  -V, --version   Show version
-      --no-color  Plain output (or set NO_COLOR=1)
-
-${B}EXAMPLES${N}
-  $PROG scan                    # see what's taking space
-  $PROG clean                   # clean, confirming each step
-  $PROG clean -y --only sound   # remove old GarageBand/Logic installer files
-  $PROG dupes --trash           # move duplicate files to the Trash
-
-${B}SAFE BY DESIGN${N}
-  Never touches your documents, Photos library, Xcode archives, or Docker
-  volumes/containers. Old installers and duplicates go to the Trash, not deleted.
-
-Run '$PROG help <command>' for details.
-EOF
-    ;;
+    scan) H "${h1}$PROG scan${e} — measure everything that can be cleaned. Deletes nothing." "" \
+      "${h1}USAGE${e}" "  $PROG scan [options]" "" \
+      "${h1}OPTIONS${e}" \
+      "  ${c}-o, --only${e} CATS     Only these categories (comma-separated)" \
+      "  ${c}-s, --skip${e} CATS     Skip these categories" \
+      "  ${c}-p, --projects${e}      Count project build output as checked by default" \
+      "  ${c}-a, --age${e} DAYS      What counts as old/inactive (default: 30)" "" \
+      "${h1}EXAMPLES${e}" "  $PROG scan" "  $PROG scan --only docker,go,node" ;;
+    clean) H "${h1}$PROG clean${e} — scan, then pick what to remove in an interactive checklist." "" \
+      "${h1}USAGE${e}" "  $PROG clean [options]" "" \
+      "  Use ↑/↓ to move, space to tick, a/n for all/none, Enter to confirm, q to cancel." \
+      "  You're asked once more before anything is deleted." "" \
+      "${h1}OPTIONS${e}" \
+      "  ${c}-y, --yes${e}           No checklist or questions; clean the checked-by-default items" \
+      "  ${c}-n, --dry-run${e}       Go through everything but delete nothing" \
+      "  ${c}-o, --only${e} CATS     Only these categories (comma-separated, all checked)" \
+      "  ${c}-s, --skip${e} CATS     Skip these categories" \
+      "  ${c}-p, --projects${e}      Tick project build output (node_modules, target/, .next) by default" \
+      "  ${c}-a, --age${e} DAYS      What counts as old/inactive (default: 30)" \
+      "      ${c}--notify${e}        Show a macOS notification when done" "" \
+      "${h1}EXAMPLES${e}" \
+      "  $PROG clean                        ${g}# interactive checklist${e}" \
+      "  $PROG clean --only sound,caches    ${g}# just these two${e}" \
+      "  $PROG clean -y --skip go,docker    ${g}# no questions, skip Go and Docker${e}" \
+      "  $PROG clean -n                     ${g}# rehearse without deleting${e}" "" \
+      "  See '$PROG list' for every category." ;;
+    big) H "${h1}$PROG big${e} — find the largest files and optionally pick some to move to the Trash." "" \
+      "${h1}USAGE${e}" "  $PROG big [DIR] [options]        ${g}(default DIR: your home folder)${e}" "" \
+      "  Skips ~/Library, hidden folders, apps and the Photos/Music libraries." "" \
+      "${h1}OPTIONS${e}" \
+      "  ${c}-m, --min-size${e} MB   Only files larger than this (default: 200)" \
+      "  ${c}-l, --limit${e} N       Show at most N files (default: 25)" \
+      "  ${c}-t, --trash${e}         Pick files in a checklist and move them to the Trash" \
+      "  ${c}-n, --dry-run${e}       Don't actually move anything" "" \
+      "${h1}EXAMPLES${e}" "  $PROG big" "  $PROG big ~/Movies --min-size 1000" "  $PROG big --trash" ;;
+    dupes) H "${h1}$PROG dupes${e} — find identical files (SHA-256) and optionally move extras to the Trash." "" \
+      "${h1}USAGE${e}" "  $PROG dupes [DIR...] [options]" "" \
+      "  With no DIR, searches ~/Downloads, ~/Desktop, ~/Documents and ~/Pictures." \
+      "  In each set of identical files the oldest is kept." "" \
+      "${h1}OPTIONS${e}" \
+      "  ${c}-m, --min-size${e} MB   Ignore files smaller than this (default: 1)" \
+      "  ${c}-t, --trash${e}         Pick duplicates in a checklist and move them to the Trash" \
+      "  ${c}-y, --yes${e}           With --trash: move every duplicate without asking" \
+      "  ${c}-r, --report${e} FILE   Save the list of duplicates to FILE" \
+      "  ${c}-n, --dry-run${e}       Don't actually move anything" "" \
+      "${h1}EXAMPLES${e}" "  $PROG dupes" "  $PROG dupes ~/Movies --min-size 100" "  $PROG dupes --trash" ;;
+    status) H "${h1}$PROG status${e} — disk usage, the biggest folders in your home, and tips." ;;
+    list) H "${h1}$PROG list${e} — every cleanup category and what it removes." ;;
+    history) H "${h1}$PROG history${e} — how much space macclean has freed, and when." "" \
+      "  ${c}--clear${e}   Delete the history" ;;
+    schedule) H "${h1}$PROG schedule${e} — clean automatically in the background (launchd)." "" \
+      "${h1}USAGE${e}" \
+      "  $PROG schedule status" \
+      "  $PROG schedule on [--weekly|--monthly] [--only CATS]" \
+      "  $PROG schedule off" "" \
+      "  Weekly runs Sundays at 11:00, monthly on the 1st at 11:00; a missed run happens on wake." \
+      "  Default categories: $(echo "$SCHEDULE_CATS" | tr ',' ' ')." \
+      "  You get a notification with the space freed; details go to ~/.local/state/macclean/auto.log." ;;
+    completion) H "${h1}$PROG completion [zsh|bash]${e} — print shell completion." "" \
+      "  Add to ~/.zshrc:  eval \"\$($PROG completion zsh)\"" ;;
+    *) H "${ACC}${B}✦ macclean${e} ${g}$VERSION${e} — free up disk space on your Mac by removing junk and duplicate files." "" \
+      "${h1}USAGE${e}" "  $PROG <command> [options]" "" \
+      "${h1}COMMANDS${e}" \
+      "  ${c}scan${e}              Measure what can be cleaned (deletes nothing)" \
+      "  ${c}clean${e}             Pick what to remove in an interactive checklist, then clean" \
+      "  ${c}big${e} [DIR]         Find the largest files; --trash to pick some to remove" \
+      "  ${c}dupes${e} [DIR...]    Find duplicate files; --trash to pick extras to remove" \
+      "  ${c}status${e}            Disk usage and the biggest folders in your home" \
+      "  ${c}list${e}              Every cleanup category and what it removes" \
+      "  ${c}history${e}           How much space macclean has freed" \
+      "  ${c}schedule${e}          Clean automatically every week or month" \
+      "  ${c}completion${e}        Print shell completion (zsh or bash)" \
+      "  ${c}help${e} [COMMAND]    Help for a command (or: $PROG COMMAND --help)" "" \
+      "${h1}GLOBAL OPTIONS${e}" \
+      "  ${c}-h, --help${e}        Show help" \
+      "  ${c}-V, --version${e}     Show version" \
+      "      ${c}--no-color${e}    Plain output (or set NO_COLOR=1)" "" \
+      "${h1}EXAMPLES${e}" \
+      "  $PROG scan                   ${g}# what's taking space?${e}" \
+      "  $PROG clean                  ${g}# tick what to remove, then clean${e}" \
+      "  $PROG big --trash            ${g}# pick huge files to throw away${e}" \
+      "  $PROG dupes --trash          ${g}# remove duplicate copies${e}" \
+      "  $PROG schedule on --weekly   ${g}# keep it clean automatically${e}" "" \
+      "${h1}SAFE BY DESIGN${e}" \
+      "  Shows what it will do and asks first. Never touches your documents, Photos library," \
+      "  Xcode archives, or Docker volumes/containers. Files you pick go to the Trash." "" \
+      "  Run '$PROG help <command>' for details." ;;
   esac
 }
 
-# ───────────────────────── main ─────────────────────────
-[ "$(uname)" = Darwin ] || die "this tool only runs on macOS"
+# ═══════════════════════════ main ═══════════════════════════
+[ "$(uname)" = Darwin ] || die "macclean only runs on macOS"
 
 CMD="${1:-}"
 case "$CMD" in
-  ""|-h|--help)  CMD=""; help_cmd; exit 0 ;;
-  -V|--version)  say "$PROG $VERSION"; exit 0 ;;
-  help)          shift; help_cmd "${1:-}"; exit 0 ;;
-  completion)    shift; cmd_completion "${1:-zsh}"; exit 0 ;;
-  scan|clean|dupes|list|status) shift ;;
-  --no-color)    no_color; help_cmd; exit 0 ;;
-  *)             die "unknown command '$CMD' (see '$PROG --help')" ;;
+  ""|-h|--help|--no-color) CMD=""; help_cmd; exit 0 ;;
+  -V|--version) say "$PROG $VERSION"; exit 0 ;;
+  help)         shift; help_cmd "${1:-}"; exit 0 ;;
+  completion)   shift; cmd_completion "${1:-zsh}"; exit 0 ;;
+  scan|clean|big|dupes|status|list|history|schedule) shift ;;
+  *) die "unknown command '$CMD' (see '$PROG --help')" ;;
 esac
 
 parse_opts "$@"
