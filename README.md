@@ -1,6 +1,8 @@
 # macclean
 
-An interactive command-line tool that frees up disk space on macOS by removing junk, caches and duplicate files.
+A terminal app that frees up disk space on macOS by removing junk, caches and duplicate files. Use the full-screen TUI, or script it with commands.
+
+- **Full-screen TUI**: run `macclean` to get a menu on the left and the selected view on the right. Scans, searches and cleanups run in the background, so you can switch views while they work.
 
 - **Live scanning**: every category is measured in parallel, with a checklist that fills in as results arrive.
 - **Interactive checklists**: tick what to remove with the arrow keys and space, with size bars and a running total.
@@ -25,6 +27,28 @@ eval "$(macclean completion zsh)"
 ```
 
 ## Usage
+
+### TUI
+
+```bash
+macclean            # open the full-screen interface
+macclean -n         # same, as a dry run: nothing is deleted
+```
+
+| View | What it does |
+|---|---|
+| Smart clean | Scans 18 kinds of junk, lets you tick what to remove, then cleans with live progress |
+| Large files | Finds your biggest files (pick a minimum size with ←/→), lets you tick files to move to the Trash |
+| Duplicates | Finds identical files in Downloads, Desktop, Documents and Pictures (all ticked; the oldest copy is kept) |
+| Disk overview | Disk gauge, biggest folders in your home, and tips (Time Machine snapshots, iPhone backups, Docker disk) |
+| Schedule | Turn weekly or monthly background cleanups on or off |
+| History | Total space freed and recent cleanups |
+| Categories | What every category removes |
+
+Keys: `↑`/`↓` (or `j`/`k`) to move, `Enter` to open or confirm, `space` to tick, `a`/`n` to tick all or none, `1`–`8` to jump to a view, `esc` to go back to the menu, `e` to empty the Trash, `r` to scan again, `q` to quit.
+Anything that deletes or moves files asks you to confirm first. The TUI needs a terminal of at least 72×20; the logo appears when it's 76×34 or larger.
+
+### Commands
 
 ```bash
 macclean scan                      # measure what can be cleaned (deletes nothing)

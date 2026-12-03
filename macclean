@@ -2,7 +2,7 @@
 # macclean — interactive disk cleanup for macOS, right in your terminal.
 # Run `macclean --help` for every command.
 
-VERSION="2.0.0"
+VERSION="3.0.0"
 PROG="$(basename "$0")"
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in *UTF-8*|*utf8*|*UTF8*) ;; *) export LC_ALL=en_US.UTF-8 ;; esac
@@ -34,6 +34,7 @@ LIVE=0; [ -t 1 ] && LIVE=1
 SAVED_STTY=""
 
 on_exit() {
+  [ "${TUI_ON:-0}" = 1 ] && tui_leave
   local j; for j in $(jobs -p); do kill "$j" 2>/dev/null; done
   [ -n "$SAVED_STTY" ] && stty "$SAVED_STTY" </dev/tty 2>/dev/null
   [ -t 1 ] && printf '\033[?25h'
@@ -67,10 +68,17 @@ cursor_on()  { [ "$LIVE" = 1 ] && printf '\033[?25h'; }
 kb_of() { [ $# -eq 0 ] && { echo 0; return; }; du -sk "$@" 2>/dev/null | awk '{s+=$1} END{print s+0}'; }
 kb_list() { if [ -s "$1" ]; then tr '\n' '\0' < "$1" | xargs -0 du -sk 2>/dev/null | awk '{s+=$1} END{print s+0}'; else echo 0; fi; }
 free_kb() { df -k "$HOME" | awk 'NR==2{print $4}'; }
-human() {
-  awk -v k="${1:-0}" 'BEGIN{ split("KB MB GB TB",u); i=1; if (k<1) {print "0 KB"; exit}
-    while (k>=1024 && i<4) {k/=1024; i++}; if (k>=100) printf "%.0f %s\n", k, u[i]; else printf "%.1f %s\n", k, u[i] }'
+# hv VAR KB: human-readable size in pure bash (the TUI formats many per frame). human KB prints it.
+hv() {   # (locals are _h-prefixed so any caller variable name works)
+  local _hk=${2:-0} _ht _hu=0 _hs; local -a _hU=(KB MB GB TB)
+  case "$_hk" in ''|*[!0-9]*) _hk=0 ;; esac
+  if [ "$_hk" -lt 1 ]; then printf -v "$1" '%s' "0 KB"; return; fi
+  _ht=$((_hk * 10))
+  while [ $_ht -ge 10240 ] && [ $_hu -lt 3 ]; do _ht=$(((_ht + 512) / 1024)); _hu=$((_hu + 1)); done
+  if [ $_ht -ge 1000 ]; then _hs=$(((_ht + 5) / 10)); else _hs="$((_ht / 10)).$((_ht % 10))"; fi
+  printf -v "$1" '%s %s' "$_hs" "${_hU[_hu]}"
 }
+human() { local _hh; hv _hh "$1"; printf '%s\n' "$_hh"; }
 rep() { local s="" i=0; while [ $i -lt "$2" ]; do s="$s$1"; i=$((i + 1)); done; printf '%s' "$s"; }
 
 # fit VAR TEXT WIDTH: pad/truncate to WIDTH chars (keeps the start). fit_end keeps the end (for paths).
@@ -452,17 +460,22 @@ clean_screenshots() { trash_list "$(lst screenshots gen_screenshots)"; }
 size_get() { local v; v=$(cat "$TMPD/size.$1" 2>/dev/null); case "$v" in ''|*[!0-9]*) echo 0 ;; *) echo "$v" ;; esac; }
 
 # ═══════════════════════════ scanning & cleaning ═══════════════════════════
+# scan_start CAT... : measure categories in the background; each writes $TMPD/size.CAT when done.
+scan_start() {
+  local c
+  rm -f "$TMPD"/list.* "$TMPD"/size.*
+  for c in "$@"; do
+    ( v=$("size_$c" 2>/dev/null); printf '%s\n' "${v:-0}" > "$TMPD/size.$c.tmp"; mv "$TMPD/size.$c.tmp" "$TMPD/size.$c" ) &
+  done
+}
+
 # scan_live CAT... : measure every category in parallel with a live checklist.
 scan_live() {
   local -a cats T S
   local n=$# i c spin=0 pending first=1 tmp out hdr
   cats=("$@")
-  rm -f "$TMPD"/list.* "$TMPD"/size.*
-  for ((i = 0; i < n; i++)); do
-    c=${cats[i]}
-    ( v=$("size_$c" 2>/dev/null); printf '%s\n' "${v:-0}" > "$TMPD/size.$c.tmp"; mv "$TMPD/size.$c.tmp" "$TMPD/size.$c" ) &
-    fit tmp "$(cat_title "$c")" 28; T[i]=$tmp
-  done
+  scan_start "$@"
+  for ((i = 0; i < n; i++)); do fit tmp "$(cat_title "${cats[i]}")" 28; T[i]=$tmp; done
   if [ "$LIVE" = 1 ]; then
     cursor_off
     while :; do
@@ -841,17 +854,14 @@ cmd_history() {
 }
 
 sched_freq() { plutil -extract StartCalendarInterval.Day raw "$PLIST" >/dev/null 2>&1 && echo monthly || echo weekly; }
+sched_cats() { plutil -extract ProgramArguments.5 raw "$PLIST" 2>/dev/null; }
 sched_when() { [ "$1" = monthly ] && echo "on the 1st of every month at 11:00" || echo "every Sunday at 11:00"; }
-cmd_schedule() {
-  local sub="${POS[0]:-status}" cats interval esc_path
-  title_line "Automatic cleanup"
-  case "$sub" in
-    on)
-      cats="${ONLY:-$SCHEDULE_CATS}"
-      if [ "$FREQ" = monthly ]; then interval="<key>Day</key><integer>1</integer>"; else interval="<key>Weekday</key><integer>0</integer>"; fi
-      esc_path=$(printf '%s' "$PATH" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
-      mkdir -p "$STATE_DIR" "$(dirname "$PLIST")"
-      cat > "$PLIST" <<EOF
+sched_install() {   # FREQ CATS
+  local interval esc_path
+  if [ "$1" = monthly ]; then interval="<key>Day</key><integer>1</integer>"; else interval="<key>Weekday</key><integer>0</integer>"; fi
+  esc_path=$(printf '%s' "$PATH" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+  mkdir -p "$STATE_DIR" "$(dirname "$PLIST")"
+  cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -860,7 +870,7 @@ cmd_schedule() {
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string><string>$SELF</string><string>clean</string>
-    <string>--auto</string><string>--only</string><string>$cats</string><string>--no-color</string>
+    <string>--auto</string><string>--only</string><string>$2</string><string>--no-color</string>
   </array>
   <key>StartCalendarInterval</key><dict>$interval<key>Hour</key><integer>11</integer><key>Minute</key><integer>0</integer></dict>
   <key>EnvironmentVariables</key><dict><key>PATH</key><string>$esc_path</string></dict>
@@ -869,20 +879,28 @@ cmd_schedule() {
 </dict>
 </plist>
 EOF
-      plutil -lint -s "$PLIST" || die "could not write a valid schedule file"
-      launchctl bootout "gui/$UID/$AGENT" 2>/dev/null
-      launchctl bootstrap "gui/$UID" "$PLIST" 2>/dev/null || die "launchctl couldn't load the schedule"
+  plutil -lint -s "$PLIST" || return 1
+  launchctl bootout "gui/$UID/$AGENT" 2>/dev/null
+  launchctl bootstrap "gui/$UID" "$PLIST" 2>/dev/null
+}
+sched_remove() { launchctl bootout "gui/$UID/$AGENT" 2>/dev/null; [ -f "$PLIST" ] && rm -f "$PLIST"; return 0; }
+cmd_schedule() {
+  local sub="${POS[0]:-status}" cats
+  title_line "Automatic cleanup"
+  case "$sub" in
+    on)
+      cats="${ONLY:-$SCHEDULE_CATS}"
+      sched_install "$FREQ" "$cats" || die "couldn't create the schedule"
       say "  ${G}✓${N} macclean will clean ${B}$(sched_when "$FREQ")${N}"
       say "    ${GR}Cleans: $(echo "$cats" | tr ',' ' ')${N}"
       say "    ${GR}If your Mac is asleep then, it runs when it wakes. You'll get a notification.${N}"
       say "    ${GR}Log: $(tilde "$STATE_DIR/auto.log")  ·  turn off: $PROG schedule off${N}" ;;
     off)
-      launchctl bootout "gui/$UID/$AGENT" 2>/dev/null
-      if [ -f "$PLIST" ]; then rm -f "$PLIST"; say "  ${G}✓${N} Automatic cleanup turned off."
-      else say "  Automatic cleanup was already off."; fi ;;
+      if [ -f "$PLIST" ]; then sched_remove; say "  ${G}✓${N} Automatic cleanup turned off."
+      else sched_remove; say "  Automatic cleanup was already off."; fi ;;
     status)
       if [ -f "$PLIST" ]; then
-        cats=$(plutil -extract ProgramArguments.5 raw "$PLIST" 2>/dev/null)
+        cats=$(sched_cats)
         say "  ${G}●${N} ${B}On${N} — runs $(sched_when "$(sched_freq)")"
         say "    ${GR}Cleans: $(echo "$cats" | tr ',' ' ')${N}"
         local last; last=$(awk -F'\t' '$3=="auto"' "$HISTORY" 2>/dev/null | tail -1)
@@ -901,7 +919,7 @@ cmd_completion() {
 #compdef macclean
 _macclean() {
   local -a cmds cats
-  cmds=(scan:'show what can be cleaned' clean:'pick and clean junk' big:'find large files' dupes:'find duplicate files'
+  cmds=(tui:'full-screen interface' scan:'show what can be cleaned' clean:'pick and clean junk' big:'find large files' dupes:'find duplicate files'
         status:'disk usage overview' list:'list categories' history:'space freed so far' schedule:'automatic cleanups'
         completion:'print shell completion' help:'show help')
   cats=(${ALL_CATS})
@@ -922,7 +940,7 @@ EOF
     bash) cat <<EOF
 _macclean() {
   local cur=\${COMP_WORDS[COMP_CWORD]}
-  if [ \$COMP_CWORD -eq 1 ]; then COMPREPLY=(\$(compgen -W "scan clean big dupes status list history schedule completion help" -- "\$cur")); return; fi
+  if [ \$COMP_CWORD -eq 1 ]; then COMPREPLY=(\$(compgen -W "tui scan clean big dupes status list history schedule completion help" -- "\$cur")); return; fi
   COMPREPLY=(\$(compgen -W "on off status --yes --dry-run --projects --age --only --skip --min-size --limit --trash --report --weekly --monthly --notify --clear --no-color --no-logo --help ${ALL_CATS}" -- "\$cur"))
 }
 complete -F _macclean macclean
@@ -930,6 +948,730 @@ EOF
     ;;
     *) die "unsupported shell '$1' (use zsh or bash)" ;;
   esac
+}
+
+# ═══════════════════════════ TUI ═══════════════════════════
+# Full-screen interface: menu on the left, the selected view on the right. Long jobs run in the
+# background and the screen redraws ~10×/s while they do. Rendering positions every row with
+# cursor moves and redraws panel borders last, so colored text never needs width math.
+
+MENU_IDS=(clean big dupes disk schedule history cats quit)
+MENU_NAMES=("Smart clean" "Large files" "Duplicates" "Disk overview" "Schedule" "History" "Categories" "Quit")
+NM=${#MENU_IDS[@]}
+LW=26                                   # menu panel width
+BIG_SIZES=(50 100 200 500 1000 2000 5000); BIG_IDX=2
+DUP_SIZES=(1 10 50 100 500); DUP_IDX=0
+E=$'\033'
+TUI_ON=0; QUIT=0; DIRTY=1; RESIZED=1; TICK=0; KBUF=""
+FOCUS=menu; MI=0; DIALOG_Q=""; DIALOG_NOTE=""; DIALOG_ACT=""; STATUS_MSG=""; STATUS_UNTIL=0
+CS=idle; BS=idle; DS=idle; KS=idle; S_CUR=0; CAT_OFF=0; SESSION_KB=0
+
+vl()     { VL[${#VL[@]}]="$1"; }
+status() { STATUS_MSG="$1"; STATUS_UNTIL=$((SECONDS + 4)); }
+ask()    { DIALOG_Q="$1"; DIALOG_NOTE="$2"; DIALOG_ACT="$3"; }
+
+# ── keyboard: non-blocking (0.1 s) reads via dd, with a small buffer for fast key repeats ──
+tui_key() {
+  KEY=""; KEY_RAW=""
+  [ -z "$KBUF" ] && KBUF=$(dd bs=32 count=1 2>/dev/null </dev/tty)
+  [ -z "$KBUF" ] && return
+  local k="${KBUF:0:1}" rest="${KBUF:1}" ch
+  if [ "$k" = "$E" ] && { [ "${rest:0:1}" = "[" ] || [ "${rest:0:1}" = "O" ]; }; then
+    k="$k${rest:0:1}"; rest="${rest:1}"
+    while [ -n "$rest" ]; do ch="${rest:0:1}"; rest="${rest:1}"; k="$k$ch"; case "$ch" in [A-Za-z~]) break ;; esac; done
+  fi
+  KBUF="$rest"; KEY_RAW="$k"
+  case "$k" in
+    "$E[A"|"${E}OA"|k) KEY=up ;;      "$E[B"|"${E}OB"|j) KEY=down ;;
+    "$E[C"|"${E}OC"|l) KEY=right ;;   "$E[D"|"${E}OD"|h) KEY=left ;;
+    "$E[H"|"${E}OH"|"$E[1~"|g) KEY=home ;;  "$E[F"|"${E}OF"|"$E[4~"|G) KEY=end ;;
+    "$E[5~") KEY=pgup ;;              "$E[6~") KEY=pgdn ;;
+    "$E[Z") KEY=btab ;;               $'\t') KEY=tab ;;
+    $'\r'|$'\n') KEY=enter ;;         ' ') KEY=space ;;
+    "$E") KEY=esc ;;                  *) KEY="$k" ;;
+  esac
+}
+
+# ── checklists (prefix C = clean, B = big files, D = duplicates) ──
+cl_reset() { eval "${1}_LABEL=(); ${1}_KB=(); ${1}_DESC=(); ${1}_SEL=(); ${1}_ID=(); ${1}_H=(); ${1}_BAR=(); ${1}_N=0; ${1}_CUR=0; ${1}_OFF=0"; }
+cl_add() {   # PREFIX LABEL KB DESC SEL ID
+  local p=$1 i; eval "i=\$${p}_N"
+  eval "${p}_LABEL[$i]=\$2; ${p}_KB[$i]=\$3; ${p}_DESC[$i]=\$4; ${p}_SEL[$i]=\$5; ${p}_ID[$i]=\$6; ${p}_N=$((i + 1))"
+}
+cl_finish() {
+  local p=$1 i n max=1 kb hs bs
+  eval "n=\$${p}_N"
+  for ((i = 0; i < n; i++)); do eval "kb=\${${p}_KB[$i]}"; [ "$kb" -gt "$max" ] && max=$kb; done
+  for ((i = 0; i < n; i++)); do
+    eval "kb=\${${p}_KB[$i]}"; hv hs "$kb"; printf -v hs '%9s' "$hs"; bs=$(bar "$kb" "$max" 12)
+    eval "${p}_H[$i]=\$hs; ${p}_BAR[$i]=\$bs"
+  done
+}
+cl_total() {
+  local p=$1 i n sel kb; CL_CNT=0; CL_KB=0
+  eval "n=\$${p}_N"
+  for ((i = 0; i < n; i++)); do
+    eval "sel=\${${p}_SEL[$i]}; kb=\${${p}_KB[$i]}"
+    [ "$sel" = 1 ] && { CL_CNT=$((CL_CNT + 1)); CL_KB=$((CL_KB + kb)); }
+  done
+}
+cl_key() {
+  local p=$1 n cur i h=$((IH - 5))
+  eval "n=\$${p}_N; cur=\$${p}_CUR"
+  [ "$n" -gt 0 ] || return 1
+  case "$KEY" in
+    up)    cur=$(((cur - 1 + n) % n)) ;;
+    down)  cur=$(((cur + 1) % n)) ;;
+    home)  cur=0 ;;
+    end)   cur=$((n - 1)) ;;
+    pgup)  cur=$((cur - h)); [ $cur -lt 0 ] && cur=0 ;;
+    pgdn)  cur=$((cur + h)); [ $cur -ge "$n" ] && cur=$((n - 1)) ;;
+    space) eval "${p}_SEL[$cur]=\$((1 - \${${p}_SEL[$cur]}))" ;;
+    a|A)   for ((i = 0; i < n; i++)); do eval "${p}_SEL[$i]=1"; done ;;
+    n|N)   for ((i = 0; i < n; i++)); do eval "${p}_SEL[$i]=0"; done ;;
+    *)     return 1 ;;
+  esac
+  eval "${p}_CUR=$cur"; return 0
+}
+cl_render() {   # PREFIX HEIGHT LABEL_WIDTH [end]
+  local p=$1 h=$2 lw=$3 mode=${4:-} n cur off i lab desc sel hs bs ptr bx dw line
+  eval "n=\$${p}_N; cur=\$${p}_CUR; off=\$${p}_OFF"
+  [ "$h" -lt 1 ] && return
+  [ "$cur" -lt "$off" ] && off=$cur
+  [ "$cur" -ge $((off + h)) ] && off=$((cur - h + 1))
+  eval "${p}_OFF=$off"
+  dw=$((CW - lw - 35))
+  local compact=0; [ $((CW - 35)) -lt 24 ] && { compact=1; lw=$((CW - 20)); }
+  for ((i = off; i < off + h && i < n; i++)); do
+    eval "lab=\${${p}_LABEL[$i]}; desc=\${${p}_DESC[$i]}; sel=\${${p}_SEL[$i]}; hs=\${${p}_H[$i]}; bs=\${${p}_BAR[$i]}"
+    if [ "$sel" = 1 ]; then bx="${G}◉${N}"; else bx="${GR}○${N}"; fi
+    if [ "$mode" = end ]; then fit_end lab "$lab" "$lw"; else fit lab "$lab" "$lw"; fi
+    if [ $i -eq "$cur" ] && [ "$FOCUS" = view ]; then ptr="${ACC}${B}❯${N}"; lab="${B}${lab}${N}"; else ptr=" "; fi
+    if [ $compact = 1 ]; then line="  $ptr $bx  $lab  ${B}${hs}${N}"
+    else
+      line="  $ptr $bx  $lab  ${B}${hs}${N}  ${bs}"
+      [ $dw -ge 8 ] && { fit desc "$desc" "$dw"; line="$line  ${GR}${desc}${N}"; }
+    fi
+    vl "$line"
+  done
+  for ((i = n - off; i < h; i++)); do vl ""; done
+}
+cl_footer() {   # PREFIX HEIGHT INFO_TEXT → "Selected …" line and an info line about the current row
+  local p=$1 h=$2 info=$3 n off more="" t
+  eval "n=\$${p}_N; off=\$${p}_OFF"
+  cl_total "$p"; hv t "$CL_KB"
+  [ "$off" -gt 0 ] && more="↑ $off more"
+  [ $((off + h)) -lt "$n" ] && more="${more:+$more  }↓ $((n - off - h)) more"
+  vl ""
+  vl "  Selected ${B}${CL_CNT}${N} of ${n}  ${GR}·${N}  ${G}${B}${t}${N}      ${GR}${more}${N}"
+  fit t "$info" $((CW - 4)); vl "  ${GR}ℹ ${t}${N}"
+}
+tui_box() {
+  local w=0 l p
+  for l in "$@"; do [ ${#l} -gt $w ] && w=${#l}; done
+  vl "  ${ACC}╭${HR:0:$((w + 4))}╮${N}"
+  for l in "$@"; do fit p "$l" $w; vl "  ${ACC}│${N}  ${B}${p}${N}  ${ACC}│${N}"; done
+  vl "  ${ACC}╰${HR:0:$((w + 4))}╯${N}"
+}
+list_lw() { local w=$((CW - 35 - ${1:-20})); [ $w -gt "${2:-80}" ] && w=${2:-80}; [ $w -lt 12 ] && w=12; echo $w; }
+
+# ── Smart clean ──
+start_clean_scan() { C_SH=(); C_SZ=(); scan_start "${C_SCAN[@]}"; CS=scanning; }
+poll_clean() {
+  local i c v k=0 n=${#C_SCAN[@]} tmp sel
+  if [ "$CS" = scanning ]; then
+    for ((i = 0; i < n; i++)); do
+      c=${C_SCAN[i]}
+      if [ -z "${C_SH[i]}" ] && [ -f "$TMPD/size.$c" ]; then
+        read -r v < "$TMPD/size.$c"; case "$v" in ''|*[!0-9]*) v=0 ;; esac
+        C_SZ[i]=$v; hv tmp "$v"; C_SH[i]=$tmp
+      fi
+      [ -n "${C_SH[i]}" ] && k=$((k + 1))
+    done
+    if [ $k -eq $n ]; then
+      cl_reset C
+      for ((i = 0; i < n; i++)); do
+        c=${C_SCAN[i]}; [ "${C_SZ[i]}" -gt 0 ] || continue
+        sel=0; in_list "$c" "$C_PRESEL" && sel=1
+        cl_add C "$(cat_title "$c")" "${C_SZ[i]}" "$(cat_desc "$c")" $sel "$c"
+      done
+      cl_finish C; CS=pick
+    fi
+  elif [ "$CS" = cleaning ]; then
+    for ((i = 0; i < ${#C_RUN[@]}; i++)); do
+      c=${C_RUN[i]}; [ -f "$TMPD/st.$c" ] && { read -r v < "$TMPD/st.$c"; C_ST[i]=$v; }
+    done
+    [ -f "$TMPD/run.done" ] && finish_clean
+  fi
+}
+do_clean() {
+  local i tmp
+  C_RUN=(); C_RUN_T=(); C_RUN_H=(); C_RUN_KB=(); C_ST=(); C_WHY=()
+  for ((i = 0; i < C_N; i++)); do
+    [ "${C_SEL[i]}" = 1 ] || continue
+    C_RUN+=("${C_ID[i]}"); fit tmp "${C_LABEL[i]}" 26; C_RUN_T+=("$tmp")
+    C_RUN_H+=("${C_H[i]}"); C_RUN_KB+=("${C_KB[i]}"); C_ST+=(""); C_WHY+=("")
+  done
+  rm -f "$TMPD"/st.* "$TMPD/run.done"
+  C_BEFORE=$(free_kb)
+  (
+    for c in "${C_RUN[@]}"; do
+      echo run > "$TMPD/st.$c"
+      if [ "$DRY_RUN" = 1 ]; then sleep 0.4; rc=0; else ( "clean_$c" ) > "$TMPD/clean.$c.log" 2>&1; rc=$?; fi
+      if [ $rc = 0 ]; then echo ok > "$TMPD/st.$c"; else echo fail > "$TMPD/st.$c"; fi
+    done
+    : > "$TMPD/run.done"
+  ) &
+  CS=cleaning
+}
+finish_clean() {
+  local i c v done_kb=0 trashed=0 failed=0 joined=""
+  C_AFTER=$(free_kb)
+  for ((i = 0; i < ${#C_RUN[@]}; i++)); do
+    c=${C_RUN[i]}
+    if [ "${C_ST[i]}" = ok ]; then
+      if in_list "$c" "$TRASH_CATS"; then trashed=$((trashed + C_RUN_KB[i])); else done_kb=$((done_kb + C_RUN_KB[i])); fi
+      joined="$joined,$c"
+    else
+      C_ST[i]=fail; failed=$((failed + 1)); v=""
+      [ -f "$TMPD/clean.$c.log" ] && read -r v < "$TMPD/clean.$c.log"
+      C_WHY[i]="${v:-failed}"
+    fi
+  done
+  C_DONE_KB=$done_kb; C_TRASHED_KB=$trashed; C_FAILED=$failed
+  if [ "$DRY_RUN" != 1 ] && [ $((done_kb + trashed)) -gt 0 ]; then
+    record_history $((done_kb + trashed)) "${joined#,}"
+    SESSION_KB=$((SESSION_KB + done_kb)); refresh_freed; refresh_history
+  fi
+  GAUGE=$(gauge); CS=done
+}
+clean_lines() {   # the per-item status list used while cleaning and in the summary
+  local i icon extra k=0 n=${#C_RUN[@]}
+  for ((i = 0; i < n; i++)); do
+    extra=""
+    case "${C_ST[i]}" in
+      run)  icon="${ACC}${SPIN[TICK % 10]}${N}" ;;
+      ok)   icon="${G}✓${N}"; k=$((k + 1)) ;;
+      fail) icon="${R}✗${N}"; k=$((k + 1)); extra="  ${R}${C_WHY[i]}${N}" ;;
+      *)    icon="${GR}·${N}" ;;
+    esac
+    vl "  $icon ${C_RUN_T[i]}  ${GR}${C_RUN_H[i]}${N}$extra"
+  done
+  CLEANED_N=$k
+}
+scan_item() {   # VAR INDEX → one "✓ title  size" cell of the scanning list
+  local _t _z
+  fit _t "$(cat_title "${C_SCAN[$2]}")" 26
+  if [ -n "${C_SH[$2]}" ]; then printf -v _z '%9s' "${C_SH[$2]}"; printf -v "$1" '%s' "  ${G}✓${N} $_t  ${GR}$_z${N}"
+  else printf -v "$1" '%s' "  ${ACC}${SPIN[TICK % 10]}${N} $_t  ${GR} scanning…${N}"; fi
+}
+view_clean() {
+  local i n k t lw a b tmp half rows line
+  case "$CS" in
+    idle)
+      vl ""; vl "  ${B}Find and remove junk files${N}"; vl ""
+      vl "  Looks in ${B}${#C_SCAN[@]}${N} places where macOS, your apps"
+      vl "  and dev tools leave caches, logs, installers"
+      vl "  and build leftovers."; vl ""
+      vl "  You see what each one uses and pick what to"
+      vl "  remove. Nothing is deleted until you confirm."; vl ""
+      vl "  ${ACC}${B}⏎${N}  Scan now" ;;
+    scanning)
+      n=${#C_SCAN[@]}; k=0
+      for ((i = 0; i < n; i++)); do [ -n "${C_SH[i]}" ] && k=$((k + 1)); done
+      vl "  ${ACC}${SPIN[TICK % 10]}${N} ${B}Scanning your Mac${N}  ${GR}$k/$n${N}"; vl ""
+      rows=$((IH - 2)); half=$n
+      [ $n -gt $rows ] && [ $CW -ge 90 ] && half=$(((n + 1) / 2))
+      for ((i = 0; i < half; i++)); do
+        scan_item line $i
+        if [ $half -lt $n ] && [ $((i + half)) -lt $n ]; then scan_item tmp $((i + half)); line="$line   $tmp"; fi
+        vl "$line"
+      done ;;
+    pick)
+      if [ "$C_N" -eq 0 ]; then
+        vl ""; vl "  ${G}✓${N} ${B}Nothing to clean — your Mac is already tidy.${N}"; vl ""; vl "  ${GR}Press r to scan again.${N}"; return
+      fi
+      t=0; for ((i = 0; i < C_N; i++)); do t=$((t + C_KB[i])); done; hv tmp $t
+      vl "  ${B}Choose what to clean${N}  ${GR}${tmp} found · ○ = opt-in${N}"; vl ""
+      lw=$(list_lw 20 26)
+      cl_render C $((IH - 5)) "$lw"
+      cl_footer C $((IH - 5)) "${C_DESC[C_CUR]}" ;;
+    cleaning)
+      vl "  ${ACC}${SPIN[TICK % 10]}${N} ${B}Cleaning…${N}$([ "$DRY_RUN" = 1 ] && printf '  %sdry run — nothing is deleted%s' "$Y" "$N")"; vl ""
+      clean_lines; vl ""
+      vl "  $(bar "$CLEANED_N" "${#C_RUN[@]}" 30 "$G")  ${B}${CLEANED_N}/${#C_RUN[@]}${N}" ;;
+    done)
+      hv a "$C_DONE_KB"
+      if [ "$DRY_RUN" = 1 ]; then tui_box "Dry run — would free about $a" "Nothing was deleted"
+      else hv tmp "$C_BEFORE"; hv b "$C_AFTER"; tui_box "✓ Cleaned $a" "Free space  $tmp  →  $b"; fi
+      [ "$C_FAILED" -gt 0 ] && vl "  ${Y}$C_FAILED item(s) couldn't be cleaned — see ✗ below.${N}"
+      if [ "$C_TRASHED_KB" -gt 0 ]; then hv tmp "$C_TRASHED_KB"; vl "  ${CY}↪${N} $tmp moved to the Trash — press ${B}e${N} to empty it."; fi
+      vl ""; clean_lines ;;
+  esac
+}
+key_clean() {
+  local i note=""
+  case "$CS" in
+    idle) [ "$KEY" = enter ] && { start_clean_scan; return 0; } ;;
+    pick)
+      [ "$C_N" -gt 0 ] && cl_key C && return 0
+      case "$KEY" in
+        enter)
+          cl_total C
+          if [ "$CL_CNT" -eq 0 ]; then status "Tick at least one item first"; return 0; fi
+          for ((i = 0; i < C_N; i++)); do [ "${C_SEL[i]}" = 1 ] && [ "${C_ID[i]}" = trash ] && note="The Trash will be emptied permanently."; done
+          hv t "$CL_KB"; ask "Clean $CL_CNT item(s) and free about $t?" "$note" do_clean; return 0 ;;
+        r) start_clean_scan; return 0 ;;
+      esac ;;
+    done)
+      case "$KEY" in r) start_clean_scan; return 0 ;; e) ask_empty_trash; return 0 ;; esac ;;
+  esac
+  return 1
+}
+
+# ── Large files ──
+start_big() { rm -f "$TMPD/big"; gen_big "$HOME" "${BIG_SIZES[BIG_IDX]}" 50 & B_PID=$!; BS=searching; }
+finish_big() {
+  local size mtime path
+  cl_reset B
+  while IFS=$'\t' read -r size mtime path; do
+    cl_add B "$(tilde "$path")" $((size / 1024)) "modified $(date -r "$mtime" '+%b %-d, %Y')" 0 "$path"
+  done < "$TMPD/big"
+  cl_finish B; BS=list
+}
+view_big() {
+  local lw
+  case "$BS" in
+    idle)
+      vl ""; vl "  ${B}Find your largest files${N}"; vl ""
+      vl "  Minimum size   ${ACC}◂${N} ${B}${BIG_SIZES[BIG_IDX]} MB${N} ${ACC}▸${N}   ${GR}←/→ to change${N}"
+      vl "  Folder         ${B}~${N}  ${GR}your home folder${N}"; vl ""
+      vl "  ${GR}Skips ~/Library, hidden folders, apps and Photos.${N}"
+      vl "  You pick which files go to the Trash; nothing"
+      vl "  is deleted until you empty the Trash."; vl ""
+      vl "  ${ACC}${B}⏎${N}  Search" ;;
+    searching) vl ""; vl "  ${ACC}${SPIN[TICK % 10]}${N} Searching ${B}~${N} for files over ${B}${BIG_SIZES[BIG_IDX]} MB${N}…" ;;
+    list)
+      if [ "$B_N" -eq 0 ]; then vl ""; vl "  ${G}✓${N} No files over ${BIG_SIZES[BIG_IDX]} MB in your home folder."; vl ""; vl "  ${GR}Press r to try a smaller size.${N}"; return; fi
+      vl "  ${B}The $B_N largest files over ${BIG_SIZES[BIG_IDX]} MB${N}  ${GR}tick to move to the Trash${N}"; vl ""
+      lw=$(list_lw 22)
+      cl_render B $((IH - 5)) "$lw" end
+      cl_footer B $((IH - 5)) "${B_ID[B_CUR]}" ;;
+    done) vl ""; vl "  ${G}✓${N} $B_MSG"; vl ""; vl "  ${GR}Press e to empty the Trash, or r to search again.${N}" ;;
+  esac
+}
+key_big() {
+  case "$BS" in
+    idle)
+      case "$KEY" in
+        left)  [ $BIG_IDX -gt 0 ] && BIG_IDX=$((BIG_IDX - 1)); return 0 ;;
+        right) [ $BIG_IDX -lt $((${#BIG_SIZES[@]} - 1)) ] && BIG_IDX=$((BIG_IDX + 1)); return 0 ;;
+        enter) start_big; return 0 ;;
+      esac ;;
+    list)
+      cl_key B && return 0
+      case "$KEY" in
+        enter|t) trash_ask B do_big_trash; return 0 ;;
+        r) BS=idle; return 0 ;;
+      esac ;;
+    done) case "$KEY" in e) ask_empty_trash; return 0 ;; r) BS=idle; return 0 ;; esac ;;
+  esac
+  return 1
+}
+
+# ── Duplicates ──
+start_dupes() { rm -f "$TMPD/dups"; gen_dupes "${DUP_SIZES[DUP_IDX]}" "${DUP_DIRS[@]}" & D_PID=$!; DS=searching; }
+finish_dupes() {
+  local size dup keep
+  cl_reset D
+  [ -f "$TMPD/dups" ] && while IFS=$'\t' read -r size dup keep; do
+    cl_add D "$(tilde "$dup")" $((size / 1024)) "same as $(tilde "$keep")" 1 "$dup"
+  done < "$TMPD/dups"
+  cl_finish D; DS=list
+}
+view_dupes() {
+  local d lw
+  case "$DS" in
+    idle)
+      vl ""; vl "  ${B}Find duplicate files${N}"; vl ""
+      vl "  Minimum size   ${ACC}◂${N} ${B}${DUP_SIZES[DUP_IDX]} MB${N} ${ACC}▸${N}   ${GR}←/→ to change${N}"
+      vl "  Folders"
+      for d in "${DUP_DIRS[@]}"; do vl "                 ${CY}$(tilde "$d")${N}"; done
+      vl ""; vl "  Files are compared by content (SHA-256)."
+      vl "  In each set of identical files the oldest"
+      vl "  copy is kept."; vl ""
+      vl "  ${ACC}${B}⏎${N}  Search" ;;
+    searching) vl ""; vl "  ${ACC}${SPIN[TICK % 10]}${N} Comparing files…" ;;
+    list)
+      if [ "$D_N" -eq 0 ]; then vl ""; vl "  ${G}✓${N} No duplicates found."; vl ""; vl "  ${GR}Press r to search again.${N}"; return; fi
+      cl_total D; hv d "$CL_KB"
+      vl "  ${B}$D_N duplicate(s) using $d${N}  ${GR}oldest copy of each is kept${N}"; vl ""
+      lw=$(list_lw 30 60)
+      cl_render D $((IH - 5)) "$lw" end
+      cl_footer D $((IH - 5)) "${D_DESC[D_CUR]}" ;;
+    done) vl ""; vl "  ${G}✓${N} $D_MSG"; vl ""; vl "  ${GR}Press e to empty the Trash, or r to search again.${N}" ;;
+  esac
+}
+key_dupes() {
+  case "$DS" in
+    idle)
+      case "$KEY" in
+        left)  [ $DUP_IDX -gt 0 ] && DUP_IDX=$((DUP_IDX - 1)); return 0 ;;
+        right) [ $DUP_IDX -lt $((${#DUP_SIZES[@]} - 1)) ] && DUP_IDX=$((DUP_IDX + 1)); return 0 ;;
+        enter) start_dupes; return 0 ;;
+      esac ;;
+    list)
+      cl_key D && return 0
+      case "$KEY" in
+        enter|t) trash_ask D do_dupes_trash; return 0 ;;
+        r) DS=idle; return 0 ;;
+      esac ;;
+    done) case "$KEY" in e) ask_empty_trash; return 0 ;; r) DS=idle; return 0 ;; esac ;;
+  esac
+  return 1
+}
+
+# ── moving picked files to the Trash, emptying it ──
+trash_ask() {   # PREFIX ACTION
+  local t; cl_total "$1"
+  if [ "$CL_CNT" -eq 0 ]; then status "Tick at least one file first"; return; fi
+  hv t "$CL_KB"; ask "Move $CL_CNT file(s) ($t) to the Trash?" "You can still restore them until you empty the Trash." "$2"
+}
+do_trash_list() {
+  local p=$1 i n id sel kb cnt=0 tot=0 t
+  eval "n=\$${p}_N"
+  for ((i = 0; i < n; i++)); do
+    eval "sel=\${${p}_SEL[$i]}; id=\${${p}_ID[$i]}; kb=\${${p}_KB[$i]}"
+    [ "$sel" = 1 ] || continue
+    [ -e "$id" ] && to_trash "$id"; cnt=$((cnt + 1)); tot=$((tot + kb))
+  done
+  hv t "$tot"
+  if [ "$DRY_RUN" = 1 ]; then TR_MSG="Dry run — would have moved $cnt file(s), $t, to the Trash."
+  else TR_MSG="Moved $cnt file(s), $t, to the Trash."; fi
+}
+do_big_trash()   { do_trash_list B; B_MSG=$TR_MSG; BS=done; }
+do_dupes_trash() { do_trash_list D; D_MSG=$TR_MSG; DS=done; }
+ask_empty_trash() {
+  local kb t; kb=$(size_trash)
+  if [ "$kb" -gt 0 ]; then hv t "$kb"; ask "Empty the Trash and free $t?" "This permanently deletes everything in it." do_empty_trash
+  else status "The Trash is empty, or your terminal can't open it (needs Full Disk Access)"; fi
+}
+do_empty_trash() {
+  local kb t msg; kb=$(size_trash); hv t "$kb"
+  if [ "$DRY_RUN" = 1 ]; then status "Dry run — the Trash was not emptied"; return; fi
+  if msg=$(clean_trash); then
+    status "✓ Trash emptied — freed $t"; record_history "$kb" trash
+    SESSION_KB=$((SESSION_KB + kb)); refresh_freed; refresh_history; GAUGE=$(gauge)
+  else status "✗ $msg"; fi
+}
+
+# ── Disk overview ──
+gen_disk() {
+  gen_top
+  local snaps ios colima t
+  {
+    snaps=$(tmutil listlocalsnapshots / 2>/dev/null | grep -c 'com.apple')
+    [ "${snaps:-0}" -gt 0 ] && echo "$snaps local Time Machine snapshot(s). Free them: sudo tmutil thinlocalsnapshots / 999999999999 4"
+    ios=$(kb_of "$HOME/Library/Application Support/MobileSync/Backup")
+    [ "$ios" -gt 1048576 ] && { hv t "$ios"; echo "iPhone/iPad backups use $t. Manage them in Finder › your device."; }
+    colima=$(kb_of "$HOME/.colima")
+    [ "$colima" -gt 10485760 ] && { hv t "$colima"; echo "The Colima (Docker) disk uses $t. Remove unused images with docker rmi."; }
+  } > "$TMPD/tips"
+}
+start_disk() { rm -f "$TMPD/top" "$TMPD/tips"; gen_disk & K_PID=$!; KS=measuring; }
+finish_disk() {
+  local kb path max=1 lab sz t
+  K_LINES=(); K_TIPS=()
+  [ -s "$TMPD/top" ] && max=$(head -1 "$TMPD/top" | cut -f1)
+  while IFS=$'\t' read -r kb path; do
+    case "$path" in /var/folders/*|/private/var/folders/*) lab="System cache folder (/var/folders)" ;; *) lab="$(tilde "$path")" ;; esac
+    hv t "$kb"; printf -v sz '%9s' "$t"
+    K_LINES+=("  ${B}${sz}${N}  $(bar "$kb" "$max" 20)  $lab")
+  done < "$TMPD/top"
+  while IFS= read -r t; do K_TIPS+=("  ${Y}!${N} $t"); done < "$TMPD/tips"
+  KS=ready
+}
+view_disk() {
+  local l
+  vl "$GAUGE"; vl ""
+  case "$KS" in
+    idle|measuring) vl "  ${ACC}${SPIN[TICK % 10]}${N} Measuring the folders in your home… ${GR}(takes a few seconds)${N}" ;;
+    ready)
+      vl "  ${B}Biggest folders in your home${N}"
+      for l in "${K_LINES[@]}"; do vl "$l"; done
+      vl ""
+      for l in "${K_TIPS[@]}"; do vl "$l"; done
+      [ ${#K_TIPS[@]} -gt 0 ] && vl ""
+      vl "  ${GR}Press r to measure again. Smart clean shows what can be removed safely.${N}" ;;
+  esac
+}
+key_disk() { [ "$KEY" = r ] && [ "$KS" != measuring ] && { start_disk; return 0; }; return 1; }
+
+# ── Schedule ──
+refresh_sched() {
+  if [ -f "$PLIST" ]; then SCHED_STATE=$(sched_freq); SCHED_CATS=$(sched_cats); else SCHED_STATE=off; SCHED_CATS=$SCHEDULE_CATS; fi
+  SCHED_LAST=$(awk -F'\t' '$3=="auto"' "$HISTORY" 2>/dev/null | tail -1)
+  case "$SCHED_STATE" in off) S_CUR=0 ;; weekly) S_CUR=1 ;; monthly) S_CUR=2 ;; esac
+}
+view_schedule() {
+  local i ids=(off weekly monthly) names=("Off" "Weekly" "Monthly") whens=("No automatic cleanups" "Every Sunday at 11:00" "On the 1st of every month at 11:00") mark ptr lab t
+  vl ""; vl "  ${B}Clean automatically in the background${N}"; vl ""
+  for ((i = 0; i < 3; i++)); do
+    if [ "$SCHED_STATE" = "${ids[i]}" ]; then mark="${G}●${N}"; else mark="${GR}○${N}"; fi
+    fit lab "${names[i]}" 9
+    if [ $i -eq $S_CUR ] && [ "$FOCUS" = view ]; then ptr="${ACC}${B}❯${N}"; lab="${B}${lab}${N}"; else ptr=" "; fi
+    vl "  $ptr $mark  $lab ${GR}${whens[i]}${N}"
+  done
+  vl ""
+  vl "  ${GR}Cleans:${N} $(echo "$SCHED_CATS" | tr ',' ' ')"
+  vl "  ${GR}A missed run happens when your Mac wakes. You get a notification${N}"
+  vl "  ${GR}with the space freed. Log: ~/.local/state/macclean/auto.log${N}"
+  if [ -n "$SCHED_LAST" ]; then hv t "$(echo "$SCHED_LAST" | cut -f2)"; vl ""; vl "  ${GR}Last automatic run:${N} $(echo "$SCHED_LAST" | cut -f1), freed $t"; fi
+}
+key_schedule() {
+  case "$KEY" in
+    up)    S_CUR=$(((S_CUR + 2) % 3)); return 0 ;;
+    down)  S_CUR=$(((S_CUR + 1) % 3)); return 0 ;;
+    enter)
+      case $S_CUR in
+        0) sched_remove; status "Automatic cleanup turned off" ;;
+        1) if sched_install weekly "$SCHED_CATS"; then status "✓ Scheduled every Sunday at 11:00"; else status "✗ Couldn't create the schedule"; fi ;;
+        2) if sched_install monthly "$SCHED_CATS"; then status "✓ Scheduled on the 1st of every month"; else status "✗ Couldn't create the schedule"; fi ;;
+      esac
+      refresh_sched; return 0 ;;
+  esac
+  return 1
+}
+
+# ── History ──
+refresh_freed() { local v; v=$(hist_total); hv FREED_H "$v"; }
+refresh_history() {
+  local count since max when kb mode cats sz c t
+  H_SUM=(); H_LINES=()
+  [ -s "$HISTORY" ] || return
+  count=$(wc -l < "$HISTORY" | tr -d ' '); since=$(head -1 "$HISTORY" | cut -f1 | cut -d' ' -f1)
+  hv t "$(hist_total)"; H_SUM=("Total freed: $t" "$count cleanup(s) since $since")
+  max=$(tail -n 30 "$HISTORY" | awk -F'\t' '$2>m{m=$2} END{print m+0}')
+  while IFS=$'\t' read -r when kb mode cats; do
+    hv t "$kb"; printf -v sz '%9s' "$t"; fit c "$(echo "$cats" | tr ',' ' ')" 40
+    [ "$mode" = auto ] && mode="${CY}auto  ${N}" || mode="${GR}manual${N}"
+    H_LINES+=("  ${GR}${when}${N}  ${B}${sz}${N}  $(bar "$kb" "$max" 12 "$G")  $mode  ${GR}${c}${N}")
+  done < <(tail -r -n 30 "$HISTORY")
+}
+view_history() {
+  local i
+  if [ ${#H_SUM[@]} -eq 0 ]; then vl ""; vl "  No cleanups yet. Space you free with macclean shows up here."; return; fi
+  tui_box "${H_SUM[@]}"; vl ""; vl "  ${B}Recent cleanups${N}"
+  for ((i = 0; i < ${#H_LINES[@]} && i < IH - 7; i++)); do vl "${H_LINES[i]}"; done
+}
+do_clear_history() { rm -f "$HISTORY"; refresh_history; refresh_freed; status "History cleared"; }
+key_history() { [ "$KEY" = x ] && [ ${#H_SUM[@]} -gt 0 ] && { ask "Clear the cleanup history?" "" do_clear_history; return 0; }; return 1; }
+
+# ── Categories ──
+build_cat_lines() {
+  local c mark lab
+  CAT_LINES=()
+  for c in $ALL_CATS; do
+    if in_list "$c" "$DEFAULT_CATS"; then mark="${G}●${N}"; else mark="${GR}○${N}"; fi
+    fit lab "$c" 12
+    CAT_LINES+=("  $mark ${CY}${lab}${N} ${B}$(cat_title "$c")${N}" "                 ${GR}$(cat_desc "$c")${N}")
+  done
+}
+view_cats() {
+  local i h=$((IH - 2)) n=${#CAT_LINES[@]}
+  [ $CAT_OFF -gt $((n - h)) ] && CAT_OFF=$((n - h)); [ $CAT_OFF -lt 0 ] && CAT_OFF=0
+  for ((i = CAT_OFF; i < CAT_OFF + h && i < n; i++)); do vl "${CAT_LINES[i]}"; done
+  for ((; i < CAT_OFF + h; i++)); do vl ""; done
+  vl ""; vl "  ${G}●${N} checked by default   ${GR}○${N} opt-in      ${GR}$([ $((CAT_OFF + h)) -lt $n ] && echo '↓ more')${N}"
+}
+key_cats() {
+  case "$KEY" in
+    up)   CAT_OFF=$((CAT_OFF - 2)); return 0 ;;
+    down) CAT_OFF=$((CAT_OFF + 2)); return 0 ;;
+    pgup) CAT_OFF=$((CAT_OFF - IH + 2)); return 0 ;;
+    pgdn) CAT_OFF=$((CAT_OFF + IH - 2)); return 0 ;;
+  esac
+  return 1
+}
+
+# ── Quit ──
+view_quit() {
+  local t
+  vl ""; vl "  ${B}Leave macclean?${N}"; vl ""
+  if [ "$SESSION_KB" -gt 0 ]; then hv t "$SESSION_KB"; vl "  You freed ${G}${B}$t${N} this session."; vl ""; fi
+  vl "  ${ACC}${B}⏎${N}  Quit"
+}
+key_quit() { [ "$KEY" = enter ] && { request_quit; return 0; }; return 1; }
+request_quit() {
+  if [ "$CS" = cleaning ]; then ask "Cleaning is still running. Quit and stop it?" "" do_quit; else QUIT=1; fi
+}
+do_quit() { QUIT=1; }
+
+# ── frame ──
+is_busy() {
+  case "$1" in
+    clean) [ "$CS" = scanning ] || [ "$CS" = cleaning ] ;;
+    big)   [ "$BS" = searching ] ;;
+    dupes) [ "$DS" = searching ] ;;
+    disk)  [ "$KS" = measuring ] ;;
+    *)     return 1 ;;
+  esac
+}
+hints() {
+  if [ -n "$DIALOG_Q" ]; then echo "y yes  n / esc no"; return; fi
+  if [ "$FOCUS" = menu ]; then echo "↑↓ choose   ⏎ open   1-$NM jump   q quit"; return; fi
+  local back="esc menu" list="↑↓ move  space tick  a all  n none"
+  case "${MENU_IDS[MI]}:" in
+    clean:) case "$CS" in
+              idle) echo "⏎ scan  $back" ;; scanning) echo "scanning…  $back" ;;
+              pick) echo "$list  ⏎ clean  r rescan  $back" ;;
+              cleaning) echo "cleaning…  $back" ;; done) echo "r scan again  e empty Trash  $back" ;;
+            esac ;;
+    big:|dupes:)
+      local st=$BS; [ "${MENU_IDS[MI]}" = dupes ] && st=$DS
+      case "$st" in
+        idle) echo "←/→ size  ⏎ search  $back" ;; searching) echo "searching…  $back" ;;
+        list) echo "$list  ⏎ move to Trash  r new search  $back" ;;
+        done) echo "e empty Trash  r new search  $back" ;;
+      esac ;;
+    disk:)     echo "r refresh  $back" ;;
+    schedule:) echo "↑↓ choose  ⏎ apply  $back" ;;
+    history:)  echo "x clear history  $back" ;;
+    cats:)     echo "↑↓ scroll  $back" ;;
+    quit:)     echo "⏎ quit  $back" ;;
+  esac
+}
+render() {
+  local R=$T_ROWS C=$T_COLS o="" r i idx H P0 P1 bl br t ml k name bz dry="" foot x y w h l p
+  if [ "$R" -lt 20 ] || [ "$C" -lt 72 ]; then
+    printf '%s[H%s[2J  Please make the terminal at least 72×20 (it is %s×%s).' "$E" "$E" "$C" "$R"; return
+  fi
+  [ "$DRY_RUN" = 1 ] && dry="   ${Y}${B}DRY RUN${N}${Y} · nothing is deleted${N}"
+  if [ "$R" -ge 34 ] && [ "$C" -ge 76 ]; then
+    for ((i = 0; i < 6; i++)); do o="$o$E[$((i + 1));1H$E[2K  ${LOGO_C[i]}${LOGO[i]}${N}"; done
+    o="$o$E[7;1H$E[2K  ${CY}✦ disk cleanup for macOS${N}  ${GR}·  v$VERSION${N}$dry"
+    o="$o$E[8;1H$E[2K$GAUGE"
+    H=8
+  else
+    o="$o$E[1;1H$E[2K  ${ACC}${B}✦ MACCLEAN${N}  ${GR}disk cleanup for macOS · v$VERSION${N}$dry"
+    o="$o$E[2;1H$E[2K$GAUGE"
+    H=2
+  fi
+  P0=$((H + 1)); P1=$((R - 1)); IH=$((P1 - P0 - 1)); CW=$((C - LW - 4))
+  VL=(); "view_${MENU_IDS[MI]}"
+  if [ "$FOCUS" = menu ]; then bl=$ACC; br=$GR; else bl=$GR; br=$ACC; fi
+  t="${MENU_NAMES[MI]}"
+  o="$o$E[${P0};1H$E[2K${bl}╭─ ${B}Menu${N}${bl} ${HR:0:$((LW - 9))}╮${br}╭─ ${B}${t}${N}${br} ${HR:0:$((C - LW - 5 - ${#t}))}╮${N}"
+  for ((idx = 0; idx < IH; idx++)); do
+    r=$((P0 + 1 + idx)); ml=""; k=$((idx - 1))
+    if [ $idx -ge 1 ] && [ $k -lt $NM ]; then
+      fit name "${MENU_NAMES[k]}" 14; bz=""
+      is_busy "${MENU_IDS[k]}" && bz="${ACC}${SPIN[TICK % 10]}${N}"
+      if [ $k -eq $MI ]; then
+        if [ "$FOCUS" = menu ]; then ml="${ACC}${B}❯ $((k + 1))  ${name}${N} $bz"; else ml="${ACC}› $((k + 1))  ${name}${N} $bz"; fi
+      else ml="  ${GR}$((k + 1))${N}  ${name} $bz"; fi
+    elif [ $idx -eq $((IH - 2)) ]; then ml="${GR}Freed so far${N}"
+    elif [ $idx -eq $((IH - 1)) ]; then ml="${G}${B}${FREED_H}${N}"
+    fi
+    o="$o$E[${r};1H$E[2K${bl}│${N} ${ml}$E[${r};${LW}H${bl}│${br}│${N} ${VL[idx]}$E[${r};${C}H${br}│${N}"
+  done
+  o="$o$E[${P1};1H$E[2K${bl}╰${HR:0:$((LW - 2))}╯${br}╰${HR:0:$((C - LW - 2))}╯${N}"
+  foot=$(hints)
+  o="$o$E[${R};1H$E[2K  ${GR}${foot}${N}"
+  if [ -n "$STATUS_MSG" ]; then
+    x=$((C - ${#STATUS_MSG} - 1)); [ $x -lt 1 ] && x=1
+    o="$o$E[${R};${x}H${B}${STATUS_MSG}${N}"
+  fi
+  if [ -n "$DIALOG_Q" ]; then   # centered confirmation box
+    w=${#DIALOG_Q}; [ ${#DIALOG_NOTE} -gt $w ] && w=${#DIALOG_NOTE}; [ $w -lt 24 ] && w=24; w=$((w + 4))
+    h=4; [ -n "$DIALOG_NOTE" ] && h=5
+    x=$(((C - w - 2) / 2 + 1)); y=$((P0 + (IH - h - 2) / 2))
+    o="$o$E[${y};${x}H${ACC}╭${HR:0:$w}╮${N}"
+    for l in blank question note blank buttons; do
+      [ $l = note ] && [ -z "$DIALOG_NOTE" ] && continue
+      y=$((y + 1))
+      case $l in
+        blank)    fit p "" $((w - 4)); p="$p" ;;
+        question) fit p "$DIALOG_Q" $((w - 4)); p="${B}${p}${N}" ;;
+        note)     fit p "$DIALOG_NOTE" $((w - 4)); p="${GR}${p}${N}" ;;
+        buttons)  fit p "" $((w - 18)); p="$p${ACC}${B}y${N} Yes     ${ACC}${B}n${N} No" ;;
+      esac
+      o="$o$E[${y};${x}H${ACC}│${N}  ${p}  ${ACC}│${N}"
+    done
+    o="$o$E[$((y + 1));${x}H${ACC}╰${HR:0:$w}╯${N}"
+  fi
+  printf '%s' "$o"
+}
+poll() {
+  local anim=0
+  case "$CS" in scanning|cleaning) anim=1; poll_clean ;; esac
+  [ "$BS" = searching ] && { anim=1; kill -0 "$B_PID" 2>/dev/null || finish_big; }
+  [ "$DS" = searching ] && { anim=1; kill -0 "$D_PID" 2>/dev/null || finish_dupes; }
+  [ "$KS" = measuring ] && { anim=1; kill -0 "$K_PID" 2>/dev/null || finish_disk; }
+  [ $SECONDS -ge $GAUGE_AT ] && { GAUGE=$(gauge); GAUGE_AT=$((SECONDS + 15)); DIRTY=1; }
+  [ -n "$STATUS_MSG" ] && [ $SECONDS -ge $STATUS_UNTIL ] && { STATUS_MSG=""; DIRTY=1; }
+  [ $anim = 1 ] && DIRTY=1
+}
+open_view() {
+  case "${MENU_IDS[MI]}" in
+    quit) request_quit; return ;;
+    clean) [ "$CS" = idle ] && start_clean_scan ;;
+    disk)  [ "$KS" = idle ] && start_disk ;;
+    schedule) refresh_sched ;;
+  esac
+  FOCUS=view
+}
+handle_key() {
+  if [ -n "$DIALOG_Q" ]; then
+    case "$KEY" in
+      y|Y) local act=$DIALOG_ACT; DIALOG_Q=""; "$act" ;;
+      n|N|esc|q) DIALOG_Q="" ;;
+    esac
+    return
+  fi
+  if [ "$FOCUS" = menu ]; then
+    case "$KEY" in
+      up)   MI=$(((MI - 1 + NM) % NM)) ;;
+      down) MI=$(((MI + 1) % NM)) ;;
+      enter|right|tab|space) open_view ;;
+      [1-9]) [ "$KEY" -le $NM ] && { MI=$((KEY - 1)); open_view; } ;;
+      q|Q|esc) request_quit ;;
+    esac
+    return
+  fi
+  case "$KEY" in esc|tab|btab) FOCUS=menu; return ;; esac
+  "key_${MENU_IDS[MI]}" && return
+  case "$KEY" in left|q|Q) FOCUS=menu ;; esac
+}
+tui_leave() {
+  [ "$TUI_ON" = 1 ] || return
+  printf '%s[?7h%s[?25h%s[?1049l' "$E" "$E" "$E"; TUI_ON=0
+  [ -n "$SAVED_STTY" ] && stty "$SAVED_STTY" </dev/tty 2>/dev/null; SAVED_STTY=""
+}
+cmd_tui() {
+  need_tty "the TUI needs a terminal — see '$PROG --help' for the other commands"
+  local i
+  build_lists; C_SCAN=($LIST); C_PRESEL="$PRESEL"
+  HR=$(rep ─ 400)
+  for ((i = 0; i < ${#LOGO[@]}; i++)); do LOGO_C[i]=""; [ "$USE_COLOR" = 1 ] && LOGO_C[i]="$E[38;5;${LOGO_COLORS[i]}m"; done
+  GAUGE=$(gauge); GAUGE_AT=$((SECONDS + 15))
+  refresh_freed; refresh_sched; refresh_history; build_cat_lines
+  SAVED_STTY=$(stty -g </dev/tty)
+  stty -echo -icanon -icrnl min 0 time 1 </dev/tty
+  printf '%s[?1049h%s[?25l%s[?7l' "$E" "$E" "$E"; TUI_ON=1
+  trap 'RESIZED=1' WINCH
+  trap '' TSTP
+  while [ "$QUIT" != 1 ]; do
+    if [ "$RESIZED" = 1 ]; then RESIZED=0; T_ROWS=$(tput lines); T_COLS=$(tput cols); DIRTY=1; fi
+    poll
+    [ "$DIRTY" = 1 ] && { render; DIRTY=0; }
+    tui_key
+    [ -n "$KEY" ] && { handle_key; DIRTY=1; }
+    TICK=$((TICK + 1))
+  done
+  tui_leave
+  [ "$SESSION_KB" -gt 0 ] && say "  ${G}✓${N} macclean freed ${B}$(human "$SESSION_KB")${N} this session."
+  return 0
 }
 
 # ═══════════════════════════ help ═══════════════════════════
@@ -983,6 +1725,19 @@ help_cmd() {
       "  ${c}-r, --report${e} FILE   Save the list of duplicates to FILE" \
       "  ${c}-n, --dry-run${e}       Don't actually move anything" "" \
       "${h1}EXAMPLES${e}" "  $PROG dupes" "  $PROG dupes ~/Movies --min-size 100" "  $PROG dupes --trash" ;;
+    tui) H "${h1}$PROG tui${e} — full-screen interface. Also opens when you run '$PROG' with no command." "" \
+      "  Menu on the left, the selected view on the right. Scans and cleanups run in the" \
+      "  background, so you can switch views while they work." "" \
+      "${h1}KEYS${e}" \
+      "  ${c}↑↓${e} / ${c}j k${e}      move             ${c}⏎${e}       open / confirm" \
+      "  ${c}space${e}         tick an item     ${c}a${e} / ${c}n${e}   tick all / none" \
+      "  ${c}1-8${e}           jump to a view   ${c}esc${e}     back to the menu" \
+      "  ${c}e${e}             empty the Trash  ${c}r${e}       scan / search again" \
+      "  ${c}q${e}             quit" "" \
+      "${h1}OPTIONS${e}" \
+      "  ${c}-n, --dry-run${e}       Go through everything but delete nothing" \
+      "  ${c}-p, --projects${e}      Tick project build output by default" \
+      "  ${c}-a, --age${e} DAYS      What counts as old/inactive (default: 30)" ;;
     status) H "${h1}$PROG status${e} — disk usage, the biggest folders in your home, and tips." ;;
     list) H "${h1}$PROG list${e} — every cleanup category and what it removes." ;;
     history) H "${h1}$PROG history${e} — how much space macclean has freed, and when." "" \
@@ -999,8 +1754,9 @@ help_cmd() {
       "  Add to ~/.zshrc:  eval \"\$($PROG completion zsh)\"" ;;
     *) want_logo && { logo; say ""; }
       H "${ACC}${B}✦ macclean${e} ${g}$VERSION${e} — free up disk space on your Mac by removing junk and duplicate files." "" \
-      "${h1}USAGE${e}" "  $PROG <command> [options]" "" \
+      "${h1}USAGE${e}" "  $PROG                       ${g}# open the full-screen TUI${e}" "  $PROG <command> [options]" "" \
       "${h1}COMMANDS${e}" \
+      "  ${c}tui${e}               Full-screen interface (the default with no command)" \
       "  ${c}scan${e}              Measure what can be cleaned (deletes nothing)" \
       "  ${c}clean${e}             Pick what to remove in an interactive checklist, then clean" \
       "  ${c}big${e} [DIR]         Find the largest files; --trash to pick some to remove" \
@@ -1034,11 +1790,12 @@ help_cmd() {
 
 CMD="${1:-}"
 case "$CMD" in
-  ""|-h|--help|--no-color|--no-logo) CMD=""; help_cmd; exit 0 ;;
+  -h|--help) CMD=""; help_cmd; exit 0 ;;
+  ""|-[!V]*) if [ -t 0 ] && [ -t 1 ]; then CMD=tui; else CMD=""; help_cmd; exit 0; fi ;;
   -V|--version) say "$PROG $VERSION"; exit 0 ;;
   help)         shift; help_cmd "${1:-}"; exit 0 ;;
   completion)   shift; cmd_completion "${1:-zsh}"; exit 0 ;;
-  scan|clean|big|dupes|status|list|history|schedule) shift ;;
+  scan|clean|big|dupes|status|list|history|schedule|tui) shift ;;
   *) die "unknown command '$CMD' (see '$PROG --help')" ;;
 esac
 
