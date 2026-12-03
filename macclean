@@ -1,0 +1,475 @@
+#!/bin/bash
+# macclean — reclaim disk space from junk and redundant files on macOS.
+# Run `macclean --help` for usage.
+
+set -u
+VERSION="1.0.0"
+PROG="$(basename "$0")"
+
+# ───────────────────────── configuration ─────────────────────────
+PROJECT_DIRS=("$HOME/projects" "$HOME/work" "$HOME/code" "$HOME/dev" "$HOME/src")
+DUP_DIRS=("$HOME/Downloads" "$HOME/Desktop" "$HOME/Documents" "$HOME/Pictures")
+ALL_CATS="trash sound caches logs installers brew npm pip go cargo gradle xcode docker projects"
+DEFAULT_CATS="trash sound caches logs installers brew npm pip go cargo gradle xcode docker"
+
+UCACHE="$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)"   # /var/folders/.../C/
+XC="$HOME/Library/Developer/Xcode"
+TMPD="$(mktemp -d)"; trap 'rm -rf "$TMPD"' EXIT
+
+# ───────────────────────── output helpers ─────────────────────────
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  B=$'\033[1m'; D=$'\033[2m'; G=$'\033[32m'; Y=$'\033[33m'; R=$'\033[31m'; C=$'\033[36m'; N=$'\033[0m'
+else B=; D=; G=; Y=; R=; C=; N=; fi
+no_color() { B=; D=; G=; Y=; R=; C=; N=; }
+
+say()  { printf '%s\n' "$*"; }
+bold() { printf '%s%s%s\n' "$B" "$*" "$N"; }
+dim()  { printf '%s%s%s\n' "$D" "$*" "$N"; }
+warn() { printf '%s%s%s\n' "$Y" "$*" "$N" >&2; }
+die()  { printf '%s%s: %s%s\n' "$R" "$PROG" "$*" "$N" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+kb_of()   { du -sk "$@" 2>/dev/null | awk '{s+=$1} END{print s+0}'; }
+kb_list() { [ -s "$1" ] && tr '\n' '\0' < "$1" | xargs -0 du -sk 2>/dev/null | awk '{s+=$1} END{print s+0}' || echo 0; }
+human()   { awk -v k="$1" 'BEGIN{ split("KB MB GB TB",u); i=1; while (k>=1024 && i<4) {k/=1024; i++}; printf "%.1f %s", k, u[i] }'; }
+free_kb() { df -k "$HOME" | awk 'NR==2{print $4}'; }
+empty_dir() { [ -d "${1:?}" ] && find "$1" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; return 0; }
+to_trash() {
+  local src="$1" base dest
+  base="$(basename "$src")"; dest="$HOME/.Trash/$base"
+  [ -e "$dest" ] && dest="$HOME/.Trash/${base%.*}-$(date +%s)-$RANDOM.${base##*.}"
+  mv "$src" "$dest"
+}
+
+# ───────────────────────── categories ─────────────────────────
+# Each category has: desc_<cat> (one line), size_<cat> (prints KB), clean_<cat>.
+
+desc() {
+  case "$1" in
+    trash)      echo "Empty the Trash" ;;
+    sound)      echo "Leftover GarageBand/Logic sound-library installer .pkg files" ;;
+    caches)     echo "App caches in ~/Library/Caches (apps rebuild them)" ;;
+    logs)       echo "User logs and crash reports" ;;
+    installers) echo "Old .dmg/.pkg/.iso files in Downloads (moved to Trash)" ;;
+    brew)       echo "Homebrew old versions, downloads and unused dependencies" ;;
+    npm)        echo "npm download cache" ;;
+    pip)        echo "pip download cache" ;;
+    go)         echo "Go build and module cache" ;;
+    cargo)      echo "Cargo registry cache" ;;
+    gradle)     echo "Gradle caches" ;;
+    xcode)      echo "Xcode DerivedData, device support files, unavailable simulators" ;;
+    docker)     echo "Docker build cache and untagged images (volumes/containers kept)" ;;
+    projects)   echo "node_modules, Rust target/, .next, __pycache__ in inactive projects" ;;
+  esac
+}
+
+SOUND_PKGS="${UCACHE}com.apple.MusicApps"
+size_trash()  { kb_of "$HOME/.Trash"; }
+clean_trash() { empty_dir "$HOME/.Trash"; }
+
+size_sound()  { kb_of "$SOUND_PKGS"; }
+clean_sound() {
+  if pgrep -xq GarageBand || pgrep -q "Logic Pro"; then warn "   GarageBand/Logic is running — quit it first. Skipped."; return 1; fi
+  rm -rf "${SOUND_PKGS:?}"
+}
+
+size_caches()  { kb_of "$HOME/Library/Caches" "${UCACHE}clang"; }
+clean_caches() { empty_dir "$HOME/Library/Caches"; rm -rf "${UCACHE:?}clang" 2>/dev/null; return 0; }
+
+size_logs()  { kb_of "$HOME/Library/Logs"; }
+clean_logs() { empty_dir "$HOME/Library/Logs"; }
+
+find_installers() {
+  [ -f "$TMPD/installers" ] && return
+  find "$HOME/Downloads" -maxdepth 2 -type f \( -iname '*.dmg' -o -iname '*.pkg' -o -iname '*.mpkg' -o -iname '*.iso' \) \
+    -mtime +"$AGE" > "$TMPD/installers" 2>/dev/null
+}
+size_installers()  { find_installers; kb_list "$TMPD/installers"; }
+clean_installers() { find_installers; while IFS= read -r f; do to_trash "$f"; done < "$TMPD/installers"; }
+
+size_brew()  { have brew && kb_of "$(brew --cache)" || echo 0; }
+clean_brew() { brew cleanup --prune=all -s >/dev/null 2>&1; brew autoremove >/dev/null 2>&1; return 0; }
+
+size_npm()  { have npm && kb_of "$HOME/.npm/_cacache" || echo 0; }
+clean_npm() { npm cache clean --force >/dev/null 2>&1; }
+
+size_pip()  { have pip3 && kb_of "$(pip3 cache dir 2>/dev/null)" || echo 0; }
+clean_pip() { pip3 cache purge >/dev/null 2>&1; }
+
+size_go()  { have go && kb_of "$(go env GOMODCACHE)" "$(go env GOCACHE)" || echo 0; }
+clean_go() { go clean -cache -modcache >/dev/null 2>&1; }
+
+CARGO_DIRS=("$HOME/.cargo/registry/cache" "$HOME/.cargo/registry/src" "$HOME/.cargo/git/checkouts")
+size_cargo()  { kb_of "${CARGO_DIRS[@]}"; }
+clean_cargo() { rm -rf "${CARGO_DIRS[@]}"; }
+
+size_gradle()  { kb_of "$HOME/.gradle/caches"; }
+clean_gradle() { rm -rf "$HOME/.gradle/caches"; }
+
+size_xcode()  { kb_of "$XC/DerivedData" "$XC/iOS DeviceSupport" "$XC/watchOS DeviceSupport"; }
+clean_xcode() {
+  empty_dir "$XC/DerivedData"; empty_dir "$XC/iOS DeviceSupport"; empty_dir "$XC/watchOS DeviceSupport"
+  have xcrun && xcrun simctl delete unavailable >/dev/null 2>&1; return 0
+}
+
+docker_up() { have docker && docker info >/dev/null 2>&1; }
+size_docker() {
+  docker_up || { echo 0; return; }
+  docker system df --format '{{.Type}}\t{{.Reclaimable}}' 2>/dev/null | awk -F'\t' '
+    $1=="Build Cache" || $1=="Images" { split($2,a," "); v=a[1]; n=v+0; u=v; gsub(/[0-9.]/,"",u)
+      m=(u=="TB")?1073741824:(u=="GB")?1048576:(u=="MB")?1024:(u=="kB")?1:0; s+=n*m }
+    END{printf "%d\n", s}'
+}
+clean_docker() {
+  docker builder prune -af >/dev/null 2>&1
+  docker image prune -f >/dev/null 2>&1
+  # Colima's VM disk only shrinks on the Mac once freed blocks are trimmed.
+  have colima && colima status >/dev/null 2>&1 && colima ssh -- sudo fstrim -a >/dev/null 2>&1
+  return 0
+}
+
+find_artifacts() {
+  [ -f "$TMPD/artifacts" ] && return
+  : > "$TMPD/artifacts"
+  local root d p n recent
+  for root in "${PROJECT_DIRS[@]}"; do
+    [ -d "$root" ] || continue
+    find "$root" -type d \( -name node_modules -o -name target -o -name .next -o -name __pycache__ \) -prune 2>/dev/null |
+    while IFS= read -r d; do
+      p="$(dirname "$d")"; n="$(basename "$d")"
+      case "$n" in   # only dirs that really are build output
+        node_modules|.next) [ -f "$p/package.json" ] || continue ;;
+        target) [ -f "$p/Cargo.toml" ] || continue ;;
+      esac
+      case "$p" in */node_modules/*) continue ;; esac
+      recent=$(find "$p" -maxdepth 3 -type f -mtime -"$AGE" -not -path '*/node_modules/*' -not -path '*/target/*' \
+               -not -path '*/.next/*' -not -path '*/.git/*' -not -path '*/__pycache__/*' -print -quit 2>/dev/null)
+      [ -z "$recent" ] && echo "$d"
+    done
+  done >> "$TMPD/artifacts"
+}
+size_projects()  { find_artifacts; kb_list "$TMPD/artifacts"; }
+clean_projects() { find_artifacts; while IFS= read -r d; do rm -rf "${d:?}"; done < "$TMPD/artifacts"; }
+show_projects() {
+  [ -s "$TMPD/artifacts" ] || return
+  tr '\n' '\0' < "$TMPD/artifacts" | xargs -0 du -sh 2>/dev/null | sort -rh | sed "s|$HOME|~|; s/^/      /"
+}
+
+# ───────────────────────── option parsing ─────────────────────────
+YES=0; AGE=30; ONLY=""; SKIP=""; WITH_PROJECTS=0; DRY=0
+MIN_MB=1; DO_TRASH=0; REPORT=""; DIRS=()
+
+valid_cat() { case " $ALL_CATS " in *" $1 "*) return 0 ;; esac; return 1; }
+check_cats() {
+  local c; for c in $(echo "$1" | tr ',' ' '); do valid_cat "$c" || die "unknown category '$c' (see '$PROG list')"; done
+}
+need_arg() { [ $# -ge 2 ] && [ -n "$2" ] || die "option $1 needs a value"; }
+is_num()   { case "$1" in ''|*[!0-9]*) return 1 ;; esac; return 0; }
+
+parse_opts() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -y|--yes)       YES=1 ;;
+      -n|--dry-run)   DRY=1 ;;
+      -p|--projects)  WITH_PROJECTS=1 ;;
+      -a|--age)       need_arg "$@"; is_num "$2" || die "--age needs a number of days"; AGE="$2"; shift ;;
+      -o|--only)      need_arg "$@"; check_cats "$2"; ONLY="$2"; shift ;;
+      -s|--skip)      need_arg "$@"; check_cats "$2"; SKIP="$2"; shift ;;
+      -m|--min-size)  need_arg "$@"; is_num "$2" || die "--min-size needs a number of MB"; MIN_MB="$2"; shift ;;
+      -t|--trash)     DO_TRASH=1 ;;
+      -r|--report)    need_arg "$@"; REPORT="$2"; shift ;;
+      --no-color)     no_color ;;
+      -h|--help)      help_cmd "$CMD"; exit 0 ;;
+      -*)             die "unknown option '$1' (see '$PROG $CMD --help')" ;;
+      *)              [ "$CMD" = dupes ] || die "unexpected argument '$1'"; DIRS+=("$1") ;;
+    esac
+    shift
+  done
+}
+
+selected_cats() {
+  local list c
+  if [ -n "$ONLY" ]; then list=$(echo "$ONLY" | tr ',' ' ')
+  else list="$DEFAULT_CATS"; [ "$WITH_PROJECTS" = 1 ] && list="$list projects"; fi
+  for c in $list; do
+    case ",$SKIP," in *",$c,"*) continue ;; esac
+    echo "$c"
+  done
+}
+
+confirm() {
+  [ "$YES" = 1 ] && return 0
+  [ -r /dev/tty ] || die "not running in a terminal; pass --yes to clean without asking"
+  printf '    Clean this? [y/N] '; local a; read -r a </dev/tty
+  [ "$a" = y ] || [ "$a" = Y ]
+}
+
+# ───────────────────────── commands ─────────────────────────
+cmd_scan() {
+  local c kb total=0 n=0
+  bold "Scanning… (nothing will be deleted)"
+  say "Free space: $(human "$(free_kb)")"; say
+  printf '%s  %-11s %10s  %s%s\n' "$B" "CATEGORY" "SIZE" "DESCRIPTION" "$N"
+  for c in $(selected_cats); do
+    kb=$("size_$c"); kb=${kb:-0}
+    if [ "$kb" -gt 0 ]; then
+      printf '  %s%-11s%s %10s  %s\n' "$C" "$c" "$N" "$(human "$kb")" "$(desc "$c")"
+      [ "$c" = projects ] && show_projects
+      total=$((total + kb)); n=$((n + 1))
+    fi
+  done
+  [ "$n" = 0 ] && say "  Nothing to clean."
+  say
+  bold "Reclaimable: $(human "$total")"
+  [ "$total" -gt 0 ] && dim "Run '$PROG clean' to clean (asks before each category)."
+  case " $(selected_cats | tr '\n' ' ') " in *" projects "*) ;; *) [ -z "$ONLY" ] && dim "Add --projects to include build output from inactive projects." ;; esac
+  return 0
+}
+
+cmd_clean() {
+  [ "$DRY" = 1 ] && { cmd_scan; return; }
+  local c kb before after done_kb=0
+  before=$(free_kb)
+  bold "Cleaning$([ "$YES" = 1 ] && echo ' (no prompts)')…"
+  say "Free space: $(human "$before")"
+  for c in $(selected_cats); do
+    kb=$("size_$c"); kb=${kb:-0}
+    [ "$kb" -gt 0 ] || continue
+    say; printf '%s▸ %s%s — %s\n' "$B" "$c" "$N" "$(human "$kb")"
+    dim "    $(desc "$c")"
+    [ "$c" = projects ] && show_projects
+    if confirm; then
+      if "clean_$c"; then printf '    %s✓ cleaned%s\n' "$G" "$N"; done_kb=$((done_kb + kb)); fi
+    else say "    skipped"; fi
+  done
+  after=$(free_kb)
+  say; bold "Done. Free space: $(human "$before") → $(human "$after") (+$(human $(( after > before ? after - before : 0 ))))"
+  case " $(selected_cats | tr '\n' ' ') " in
+    *" installers "*) [ -s "$TMPD/installers" ] && dim "Installers were moved to the Trash; empty it to free that space." ;;
+  esac
+  return 0
+}
+
+cmd_dupes() {
+  [ ${#DIRS[@]} -eq 0 ] && DIRS=("${DUP_DIRS[@]}")
+  local d min_blocks=$((MIN_MB * 2048 - 1))
+  [ "$MIN_MB" -lt 1 ] && min_blocks=0
+  for d in "${DIRS[@]}"; do [ -d "$d" ] || die "not a directory: $d"; done
+  bold "Looking for duplicate files ≥ ${MIN_MB} MB in:"
+  for d in "${DIRS[@]}"; do say "  ${d/#$HOME/~}"; done
+
+  for d in "${DIRS[@]}"; do
+    find "$d" -type f -size +"$min_blocks" -not -name '.*' \
+      -not -path '*.photoslibrary/*' -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*.app/*' \
+      -exec stat -f '%z%t%m%t%N' {} + 2>/dev/null
+  done > "$TMPD/files"
+  # Hash only files that share a size with another file.
+  awk -F'\t' '{c[$1]++; l[NR]=$0; s[NR]=$1} END{for(i=1;i<=NR;i++) if(c[s[i]]>1) print l[i]}' "$TMPD/files" |
+  while IFS=$'\t' read -r size mtime path; do
+    h=$(shasum -a 256 "$path" 2>/dev/null | cut -d' ' -f1) && [ -n "$h" ] && printf '%s\t%s\t%s\t%s\n' "$h" "$mtime" "$size" "$path"
+  done | sort -t$'\t' -k1,1 -k2,2n > "$TMPD/hashed"
+  # Oldest file in each identical group is kept; the rest are duplicates.
+  awk -F'\t' '$1==prev{print $3"\t"$4"\t"keep} $1!=prev{prev=$1; keep=$4}' "$TMPD/hashed" > "$TMPD/dups"
+
+  say
+  if [ ! -s "$TMPD/dups" ]; then say "No duplicates found."; return 0; fi
+  local count kb; count=$(wc -l < "$TMPD/dups" | tr -d ' ')
+  kb=$(awk -F'\t' '{s+=$1} END{printf "%d", s/1024}' "$TMPD/dups")
+  awk -F'\t' -v h="$HOME" '{d=$2; k=$3; sub("^"h,"~",d); sub("^"h,"~",k); printf "  %s\n    %s= same as %s%s\n", d, "'"$D"'", k, "'"$N"'"}' "$TMPD/dups"
+  say; bold "$count duplicate file(s), $(human "$kb")"
+  if [ -n "$REPORT" ]; then
+    awk -F'\t' '{printf "DUPLICATE: %s\n     KEEPS: %s\n\n", $2, $3}' "$TMPD/dups" > "$REPORT"
+    say "Report written to $REPORT"
+  fi
+  if [ "$DO_TRASH" = 1 ]; then
+    say "Move the duplicates above to the Trash (the oldest copy of each is kept)?"
+    if confirm; then
+      while IFS=$'\t' read -r _ dup _; do [ -f "$dup" ] && to_trash "$dup"; done < "$TMPD/dups"
+      printf '%s✓ Moved %s file(s) to the Trash.%s\n' "$G" "$count" "$N"
+    else say "Nothing moved."; fi
+  else
+    dim "Run '$PROG dupes --trash' to move them to the Trash (oldest copy kept)."
+  fi
+}
+
+cmd_list() {
+  bold "Categories"
+  local c mark
+  for c in $ALL_CATS; do
+    case " $DEFAULT_CATS " in *" $c "*) mark=" " ;; *) mark="*" ;; esac
+    printf '  %s%-11s%s%s %s\n' "$C" "$c" "$N" "$mark" "$(desc "$c")"
+  done
+  say; dim "* not included by default — add --projects or use --only projects"
+}
+
+cmd_status() {
+  bold "Disk"
+  df -H "$HOME" | awk 'NR==2{printf "  Size %s   Used %s   Free %s   (%s full)\n", $2, $3, $4, $5}'
+  say; bold "Biggest folders in your home (this can take a moment)"
+  { du -sk "$HOME"/* "$HOME"/.[!.]* 2>/dev/null; [ -n "$UCACHE" ] && du -sk "$UCACHE" 2>/dev/null; } |
+    sort -rn | head -12 | while read -r kb path; do
+      printf '  %10s  %s\n' "$(human "$kb")" "${path/#$HOME/~}"
+    done
+  say; dim "Run '$PROG scan' to see what can be cleaned safely."
+}
+
+cmd_completion() {
+  local shell="${1:-zsh}"
+  case "$shell" in
+    zsh) cat <<EOF
+#compdef macclean
+_macclean() {
+  local -a cmds cats
+  cmds=(scan:'show what can be cleaned' clean:'clean junk files' dupes:'find duplicate files' list:'list categories' status:'disk usage overview' help:'show help' completion:'print shell completion')
+  cats=(${ALL_CATS})
+  if (( CURRENT == 2 )); then _describe 'command' cmds; return; fi
+  _arguments '(-y --yes)'{-y,--yes}'[do not ask]' '(-n --dry-run)'{-n,--dry-run}'[only show]' \\
+    '(-p --projects)'{-p,--projects}'[include project build output]' '(-a --age)'{-a,--age}'[age in days]:days:' \\
+    '(-o --only)'{-o,--only}'[only these categories]:category:_values -s , category \$cats' \\
+    '(-s --skip)'{-s,--skip}'[skip categories]:category:_values -s , category \$cats' \\
+    '(-m --min-size)'{-m,--min-size}'[min size MB]:MB:' '(-t --trash)'{-t,--trash}'[move dupes to Trash]' \\
+    '(-r --report)'{-r,--report}'[report file]:file:_files' '--no-color[no colors]' '(-h --help)'{-h,--help}'[help]' '*:directory:_files -/'
+}
+compdef _macclean macclean
+EOF
+    ;;
+    bash) cat <<EOF
+_macclean() {
+  local cur=\${COMP_WORDS[COMP_CWORD]}
+  if [ \$COMP_CWORD -eq 1 ]; then COMPREPLY=(\$(compgen -W "scan clean dupes list status help completion" -- "\$cur")); return; fi
+  COMPREPLY=(\$(compgen -W "--yes --dry-run --projects --age --only --skip --min-size --trash --report --no-color --help ${ALL_CATS}" -- "\$cur"))
+}
+complete -F _macclean macclean
+EOF
+    ;;
+    *) die "unsupported shell '$shell' (use zsh or bash)" ;;
+  esac
+}
+
+# ───────────────────────── help ─────────────────────────
+help_cmd() {
+  case "${1:-}" in
+    scan) cat <<EOF
+${B}$PROG scan${N} — show what can be cleaned and how much space it frees. Deletes nothing.
+
+${B}USAGE${N}
+  $PROG scan [options]
+
+${B}OPTIONS${N}
+  -o, --only CATS     Only these categories (comma-separated)
+  -s, --skip CATS     Skip these categories
+  -p, --projects      Include build output from inactive projects
+  -a, --age DAYS      What counts as old/inactive (default: 30)
+      --no-color      Plain output
+  -h, --help          Show this help
+
+${B}EXAMPLES${N}
+  $PROG scan
+  $PROG scan --projects --age 60
+  $PROG scan --only docker,go,npm
+EOF
+    ;;
+    clean) cat <<EOF
+${B}$PROG clean${N} — delete junk files, asking before each category.
+
+${B}USAGE${N}
+  $PROG clean [options]
+
+${B}OPTIONS${N}
+  -y, --yes           Don't ask; clean every selected category
+  -n, --dry-run       Only show what would be cleaned (same as 'scan')
+  -o, --only CATS     Only these categories (comma-separated)
+  -s, --skip CATS     Skip these categories
+  -p, --projects      Also remove build output (node_modules, target/, .next,
+                      __pycache__) from projects untouched for --age days
+  -a, --age DAYS      What counts as old/inactive (default: 30)
+      --no-color      Plain output
+  -h, --help          Show this help
+
+${B}EXAMPLES${N}
+  $PROG clean                      # interactive
+  $PROG clean --only sound,caches  # just these two
+  $PROG clean -y --skip docker,go  # everything except Docker and Go, no prompts
+  $PROG clean --projects --age 90  # include projects idle for 90+ days
+
+See '$PROG list' for the categories.
+EOF
+    ;;
+    dupes) cat <<EOF
+${B}$PROG dupes${N} — find identical files (by SHA-256) and optionally move extras to the Trash.
+
+${B}USAGE${N}
+  $PROG dupes [DIR...] [options]
+
+  With no DIR, searches ~/Downloads, ~/Desktop, ~/Documents and ~/Pictures.
+  In each set of identical files the oldest one is kept.
+
+${B}OPTIONS${N}
+  -m, --min-size MB   Ignore files smaller than this (default: 1)
+  -t, --trash         Move duplicates to the Trash (asks first unless --yes)
+  -y, --yes           Don't ask before moving
+  -r, --report FILE   Write the list of duplicates to FILE
+      --no-color      Plain output
+  -h, --help          Show this help
+
+${B}EXAMPLES${N}
+  $PROG dupes
+  $PROG dupes ~/Movies --min-size 100
+  $PROG dupes --trash
+EOF
+    ;;
+    list)       say "${B}$PROG list${N} — list the cleanup categories and what each one removes." ;;
+    status)     say "${B}$PROG status${N} — show disk usage and the biggest folders in your home directory." ;;
+    completion) say "${B}$PROG completion [zsh|bash]${N} — print shell completion. Add to ~/.zshrc:  eval \"\$($PROG completion zsh)\"" ;;
+    *) cat <<EOF
+${B}$PROG${N} $VERSION — free up disk space on your Mac by removing junk and duplicate files.
+
+${B}USAGE${N}
+  $PROG <command> [options]
+
+${B}COMMANDS${N}
+  scan            Show what can be cleaned and how much space it frees (safe, deletes nothing)
+  clean           Clean junk files, asking before each category
+  dupes [DIR...]  Find duplicate files; --trash moves the extras to the Trash
+  status          Disk usage and the biggest folders in your home directory
+  list            List cleanup categories
+  completion      Print shell completion (zsh or bash)
+  help [COMMAND]  Show help for a command
+
+${B}GLOBAL OPTIONS${N}
+  -h, --help      Show help (use after a command for that command's help)
+  -V, --version   Show version
+      --no-color  Plain output (or set NO_COLOR=1)
+
+${B}EXAMPLES${N}
+  $PROG scan                    # see what's taking space
+  $PROG clean                   # clean, confirming each step
+  $PROG clean -y --only sound   # remove old GarageBand/Logic installer files
+  $PROG dupes --trash           # move duplicate files to the Trash
+
+${B}SAFE BY DESIGN${N}
+  Never touches your documents, Photos library, Xcode archives, or Docker
+  volumes/containers. Old installers and duplicates go to the Trash, not deleted.
+
+Run '$PROG help <command>' for details.
+EOF
+    ;;
+  esac
+}
+
+# ───────────────────────── main ─────────────────────────
+[ "$(uname)" = Darwin ] || die "this tool only runs on macOS"
+
+CMD="${1:-}"
+case "$CMD" in
+  ""|-h|--help)  CMD=""; help_cmd; exit 0 ;;
+  -V|--version)  say "$PROG $VERSION"; exit 0 ;;
+  help)          shift; help_cmd "${1:-}"; exit 0 ;;
+  completion)    shift; cmd_completion "${1:-zsh}"; exit 0 ;;
+  scan|clean|dupes|list|status) shift ;;
+  --no-color)    no_color; help_cmd; exit 0 ;;
+  *)             die "unknown command '$CMD' (see '$PROG --help')" ;;
+esac
+
+parse_opts "$@"
+"cmd_$CMD"
