@@ -15,6 +15,10 @@ DEFAULT_CATS="trash sound caches appcache logs mail installers brew node pip go 
 TRASH_CATS="installers downloads screenshots"            # moved to the Trash, not deleted
 SCHEDULE_CATS="sound,logs,brew,node,pip,xcode,docker"     # what automatic cleanups remove
 
+# Personal overrides (e.g. PROJECT_DIRS, DUP_DIRS, SCHEDULE_CATS) live outside the repo.
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/macclean/config"
+[ -f "$CONFIG" ] && . "$CONFIG"
+
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/macclean"
 HISTORY="$STATE_DIR/history.tsv"
 AGENT="com.macclean.auto"

@@ -71,7 +71,15 @@ Items marked **●** are ticked by default. Items marked **○** are opt-in: tic
 
 ## Configuration
 
-Edit the top of `macclean`:
+Put your own settings in `~/.config/macclean/config` (a bash file). For example:
+
+```bash
+PROJECT_DIRS=("$HOME/projects" "$HOME/clients")
+DUP_DIRS=("$HOME/Downloads" "$HOME/Desktop")
+SCHEDULE_CATS="sound,logs,brew,node,xcode,docker"
+```
+
+The settings you can change (defaults are at the top of `macclean`):
 
 - `PROJECT_DIRS`: where to look for project build output
 - `DUP_DIRS`: the default folders for `dupes`
