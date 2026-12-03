@@ -43,7 +43,7 @@ macclean -n         # same, as a dry run: nothing is deleted
 | Disk overview | Disk gauge, biggest folders in your home, and tips (Time Machine snapshots, iPhone backups, Docker disk) |
 | Schedule | Turn weekly or monthly background cleanups on or off |
 | History | Total space freed and recent cleanups |
-| Categories | What every category removes |
+| Categories | Choose which categories Smart clean ticks by default (`space`) and how many days before things count as old (`←`/`→`). Saved to `~/.config/macclean/config` |
 
 Keys: `↑`/`↓` (or `j`/`k`) to move, `Enter` to open or confirm, `space` to tick, `a`/`n` to tick all or none, `1`–`8` to jump to a view, `esc` to go back to the menu, `e` to empty the Trash, `r` to scan again, `q` to quit.
 Anything that deletes or moves files asks you to confirm first. The TUI needs a terminal of at least 72×20; the logo appears when it's 76×34 or larger.

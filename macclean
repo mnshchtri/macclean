@@ -437,10 +437,20 @@ clean_projects() { local d; while IFS= read -r d; do [ -n "$d" ] && rm -rf "$d";
 
 gen_downloads() {
   local f
-  find "$HOME/Downloads" -mindepth 1 -maxdepth 1 ! -name '.*' -mtime +"$AGE" \
+  find "$HOME/Downloads" -mindepth 1 -maxdepth 1 ! -name '.*' \
     ! \( -iname '*.dmg' -o -iname '*.pkg' -o -iname '*.mpkg' -o -iname '*.iso' \) 2>/dev/null |
-  while IFS= read -r f; do   # skip folders with anything recent inside
-    [ -d "$f" ] && [ -n "$(find "$f" -mtime -"$AGE" -print -quit 2>/dev/null)" ] && continue
+  while IFS= read -r f; do
+    if [ -d "$f" ]; then
+      # A folder's own date changes whenever something inside is added or removed, so judge it by
+      # its files: old when none was touched within $AGE days.
+      if [ -n "$(find "$f" -type f -print -quit 2>/dev/null)" ]; then
+        [ -n "$(find "$f" -type f -mtime -"$AGE" -print -quit 2>/dev/null)" ] && continue
+      else   # an empty folder: only its own date is left to go by
+        [ -n "$(find "$f" -maxdepth 0 -mtime +"$AGE" 2>/dev/null)" ] || continue
+      fi
+    else
+      [ -n "$(find "$f" -maxdepth 0 -mtime +"$AGE" 2>/dev/null)" ] || continue
+    fi
     printf '%s\n' "$f"
   done
 }
@@ -651,7 +661,7 @@ trash_picked() {
 }
 
 # ═══════════════════════════ option parsing ═══════════════════════════
-YES=0; AGE=30; ONLY=""; SKIP=""; WITH_PROJECTS=0; DRY_RUN=0; MIN_MB=""; DO_TRASH=0; REPORT=""
+YES=0; AGE=${AGE:-30}; ONLY=""; SKIP=""; WITH_PROJECTS=0; DRY_RUN=0; MIN_MB=""; DO_TRASH=0; REPORT=""
 LIMIT=25; FREQ=weekly; NOTIFY=0; RUNMODE=manual; CLEAR=0; POS=()
 
 valid_cat() { in_list "$1" "$ALL_CATS"; }
@@ -964,7 +974,7 @@ DUP_SIZES=(1 10 50 100 500); DUP_IDX=0
 E=$'\033'
 TUI_ON=0; QUIT=0; DIRTY=1; RESIZED=1; TICK=0; KBUF=""
 FOCUS=menu; MI=0; DIALOG_Q=""; DIALOG_NOTE=""; DIALOG_ACT=""; STATUS_MSG=""; STATUS_UNTIL=0
-CS=idle; BS=idle; DS=idle; KS=idle; S_CUR=0; CAT_OFF=0; SESSION_KB=0
+CS=idle; BS=idle; DS=idle; KS=idle; S_CUR=0; CAT_OFF=0; CAT_CUR=0; SESSION_KB=0
 
 vl()     { VL[${#VL[@]}]="$1"; }
 status() { STATUS_MSG="$1"; STATUS_UNTIL=$((SECONDS + 4)); }
@@ -1089,9 +1099,10 @@ poll_clean() {
       [ -n "${C_SH[i]}" ] && k=$((k + 1))
     done
     if [ $k -eq $n ]; then
-      cl_reset C
+      cl_reset C; C_EMPTY=""
       for ((i = 0; i < n; i++)); do
-        c=${C_SCAN[i]}; [ "${C_SZ[i]}" -gt 0 ] || continue
+        c=${C_SCAN[i]}
+        [ "${C_SZ[i]}" -gt 0 ] || { C_EMPTY="${C_EMPTY:+$C_EMPTY, }$(cat_title "$c")"; continue; }
         sel=0; in_list "$c" "$C_PRESEL" && sel=1
         cl_add C "$(cat_title "$c")" "${C_SZ[i]}" "$(cat_desc "$c")" $sel "$c"
       done
@@ -1192,7 +1203,8 @@ view_clean() {
         vl ""; vl "  ${G}✓${N} ${B}Nothing to clean — your Mac is already tidy.${N}"; vl ""; vl "  ${GR}Press r to scan again.${N}"; return
       fi
       t=0; for ((i = 0; i < C_N; i++)); do t=$((t + C_KB[i])); done; hv tmp $t
-      vl "  ${B}Choose what to clean${N}  ${GR}${tmp} found · ○ = opt-in${N}"; vl ""
+      vl "  ${B}Choose what to clean${N}  ${GR}${tmp} found · ○ = opt-in${N}"
+      if [ -n "$C_EMPTY" ]; then fit t "Already clean (nothing to remove): $C_EMPTY" $((CW - 4)); vl "  ${GR}${t}${N}"; else vl ""; fi
       lw=$(list_lw 20 26)
       cl_render C $((IH - 5)) "$lw"
       cl_footer C $((IH - 5)) "${C_DESC[C_CUR]}" ;;
@@ -1468,28 +1480,69 @@ do_clear_history() { rm -f "$HISTORY"; refresh_history; refresh_freed; status "H
 key_history() { [ "$KEY" = x ] && [ ${#H_SUM[@]} -gt 0 ] && { ask "Clear the cleanup history?" "" do_clear_history; return 0; }; return 1; }
 
 # ── Categories ──
-build_cat_lines() {
-  local c mark lab
-  CAT_LINES=()
-  for c in $ALL_CATS; do
-    if in_list "$c" "$DEFAULT_CATS"; then mark="${G}●${N}"; else mark="${GR}○${N}"; fi
-    fit lab "$c" 12
-    CAT_LINES+=("  $mark ${CY}${lab}${N} ${B}$(cat_title "$c")${N}" "                 ${GR}$(cat_desc "$c")${N}")
+CAT_LIST=($ALL_CATS)
+AGE_OPTS=(1 7 14 30 60 90 180)
+change_age() {   # +1 / -1: step through AGE_OPTS, save, and make Smart clean rescan
+  local i cur=3
+  for ((i = 0; i < ${#AGE_OPTS[@]}; i++)); do [ "${AGE_OPTS[i]}" -le "$AGE" ] && cur=$i; done
+  cur=$((cur + $1)); [ $cur -lt 0 ] && cur=0; [ $cur -ge ${#AGE_OPTS[@]} ] && cur=$((${#AGE_OPTS[@]} - 1))
+  [ "${AGE_OPTS[cur]}" = "$AGE" ] && return
+  AGE=${AGE_OPTS[cur]}; save_defaults
+  case "$CS" in pick|done) CS=idle ;; esac
+  status "Old = untouched for $AGE day(s) · Smart clean will rescan"
+}
+build_cat_lines() { :; }   # descriptions are rendered live now (they depend on the toggles)
+# Save which categories are ticked by default to the personal config file.
+save_defaults() {
+  mkdir -p "$(dirname "$CONFIG")"
+  if [ -f "$CONFIG" ]; then grep -v '^DEFAULT_CATS=\|^AGE=' "$CONFIG" > "$CONFIG.tmp"; else : > "$CONFIG.tmp"; fi
+  printf 'DEFAULT_CATS="%s"   # set in the macclean Categories view\n' "$DEFAULT_CATS" >> "$CONFIG.tmp"
+  printf 'AGE=%s   # days before something counts as old (Categories view)\n' "$AGE" >> "$CONFIG.tmp"
+  mv "$CONFIG.tmp" "$CONFIG"
+}
+toggle_default() {   # CAT: flip "ticked by default", save it, and update an open Smart clean list
+  local c=$1 x new="" on=0 i
+  in_list "$c" "$DEFAULT_CATS" || on=1
+  for x in $ALL_CATS; do
+    if [ "$x" = "$c" ]; then [ $on = 1 ] && new="$new $x"
+    else in_list "$x" "$DEFAULT_CATS" && new="$new $x"; fi
   done
+  DEFAULT_CATS="${new# }"
+  save_defaults
+  build_lists; C_PRESEL="$PRESEL"
+  if [ "$CS" = pick ]; then for ((i = 0; i < C_N; i++)); do [ "${C_ID[i]}" = "$c" ] && C_SEL[i]=$on; done; fi
+  if [ $on = 1 ]; then status "✓ $(cat_title "$c") is now ticked by default"; else status "$(cat_title "$c") is now opt-in"; fi
 }
 view_cats() {
-  local i h=$((IH - 2)) n=${#CAT_LINES[@]}
-  [ $CAT_OFF -gt $((n - h)) ] && CAT_OFF=$((n - h)); [ $CAT_OFF -lt 0 ] && CAT_OFF=0
-  for ((i = CAT_OFF; i < CAT_OFF + h && i < n; i++)); do vl "${CAT_LINES[i]}"; done
-  for ((; i < CAT_OFF + h; i++)); do vl ""; done
-  vl ""; vl "  ${G}●${N} checked by default   ${GR}○${N} opt-in      ${GR}$([ $((CAT_OFF + h)) -lt $n ] && echo '↓ more')${N}"
+  local i c n=${#CAT_LIST[@]} per=$(((IH - 4) / 2)) mark lab ptr ttl desc
+  [ $per -lt 1 ] && per=1
+  [ $CAT_CUR -lt $CAT_OFF ] && CAT_OFF=$CAT_CUR
+  [ $CAT_CUR -ge $((CAT_OFF + per)) ] && CAT_OFF=$((CAT_CUR - per + 1))
+  vl "  ${GR}space: tick by default in Smart clean   ←/→: when things count as old${N}"
+  vl "  Old means untouched for  ${ACC}◂${N} ${B}${AGE} day(s)${N} ${ACC}▸${N}   ${GR}(installers, projects, downloads, screenshots)${N}"
+  for ((i = CAT_OFF; i < CAT_OFF + per && i < n; i++)); do
+    c=${CAT_LIST[i]}
+    if in_list "$c" "$DEFAULT_CATS"; then mark="${G}●${N}"; else mark="${GR}○${N}"; fi
+    fit lab "$c" 12; ttl="$(cat_title "$c")"
+    if [ $i -eq $CAT_CUR ] && [ "$FOCUS" = view ]; then ptr="${ACC}${B}❯${N}"; ttl="${ACC}${B}${ttl}${N}"; else ptr=" "; ttl="${B}${ttl}${N}"; fi
+    fit desc "$(cat_desc "$c")" $((CW - 19))
+    vl " $ptr $mark ${CY}${lab}${N} ${ttl}"
+    vl "                 ${GR}${desc}${N}"
+  done
+  for ((; i < CAT_OFF + per; i++)); do vl ""; vl ""; done
+  vl ""
+  vl "  ${G}●${N} ticked by default   ${GR}○${N} opt-in      ${GR}$([ $CAT_OFF -gt 0 ] && echo '↑ more  ')$([ $((CAT_OFF + per)) -lt $n ] && echo '↓ more')${N}"
 }
 key_cats() {
+  local n=${#CAT_LIST[@]}
   case "$KEY" in
-    up)   CAT_OFF=$((CAT_OFF - 2)); return 0 ;;
-    down) CAT_OFF=$((CAT_OFF + 2)); return 0 ;;
-    pgup) CAT_OFF=$((CAT_OFF - IH + 2)); return 0 ;;
-    pgdn) CAT_OFF=$((CAT_OFF + IH - 2)); return 0 ;;
+    up)    CAT_CUR=$(((CAT_CUR - 1 + n) % n)); return 0 ;;
+    down)  CAT_CUR=$(((CAT_CUR + 1) % n)); return 0 ;;
+    home)  CAT_CUR=0; return 0 ;;
+    end)   CAT_CUR=$((n - 1)); return 0 ;;
+    space|enter) toggle_default "${CAT_LIST[CAT_CUR]}"; return 0 ;;
+    left)  change_age -1; return 0 ;;
+    right) change_age 1; return 0 ;;
   esac
   return 1
 }
@@ -1537,7 +1590,7 @@ hints() {
     disk:)     echo "r refresh  $back" ;;
     schedule:) echo "↑↓ choose  ⏎ apply  $back" ;;
     history:)  echo "x clear history  $back" ;;
-    cats:)     echo "↑↓ scroll  $back" ;;
+    cats:)     echo "↑↓ move  space tick / untick by default  ←/→ age  $back" ;;
     quit:)     echo "⏎ quit  $back" ;;
   esac
 }
