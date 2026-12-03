@@ -46,7 +46,8 @@ set_colors() {
   else B= N= ACC= CY= G= Y= R= GR=; fi
 }
 USE_COLOR=0; [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && USE_COLOR=1
-for _a in "$@"; do [ "$_a" = --no-color ] && USE_COLOR=0; done
+SHOW_LOGO=1; [ -n "${MACCLEAN_NO_LOGO:-}" ] && SHOW_LOGO=0
+for _a in "$@"; do case "$_a" in --no-color) USE_COLOR=0 ;; --no-logo) SHOW_LOGO=0 ;; esac; done
 set_colors "$USE_COLOR"
 EL=$'\033[K'
 SPIN=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
@@ -92,7 +93,36 @@ box() {   # box LINE... (plain text)
   for l in "$@"; do fit p "$l" $w; printf '  %s│%s  %s%s%s  %s│%s\n' "$ACC" "$N" "$B" "$p" "$N" "$ACC" "$N"; done
   printf '  %s╰%s╯%s\n' "$ACC" "$(rep ─ $((w + 4)))" "$N"
 }
-title_line() { printf '\n  %s✦ macclean%s %s›%s %s%s%s\n\n' "$ACC$B" "$N" "$GR" "$N" "$B" "$1" "$N"; }
+LOGO=(
+  '███╗   ███╗ █████╗  ██████╗ ██████╗██╗     ███████╗ █████╗ ███╗   ██╗'
+  '████╗ ████║██╔══██╗██╔════╝██╔════╝██║     ██╔════╝██╔══██╗████╗  ██║'
+  '██╔████╔██║███████║██║     ██║     ██║     █████╗  ███████║██╔██╗ ██║'
+  '██║╚██╔╝██║██╔══██║██║     ██║     ██║     ██╔══╝  ██╔══██║██║╚██╗██║'
+  '██║ ╚═╝ ██║██║  ██║╚██████╗╚██████╗███████╗███████╗██║  ██║██║ ╚████║'
+  '╚═╝     ╚═╝╚═╝  ╚═╝ ╚═════╝ ╚═════╝╚══════╝╚══════╝╚═╝  ╚═╝╚═╝  ╚═══╝'
+)
+LOGO_COLORS=(141 135 99 69 75 81)   # purple → cyan gradient, one per line
+
+# The ASCII-art logo, revealed line by line. Compact version on narrow terminals.
+logo() {
+  local i cols col; cols=$(tput cols 2>/dev/null || echo 80)
+  say ""
+  if [ "$cols" -ge 72 ]; then
+    for ((i = 0; i < ${#LOGO[@]}; i++)); do
+      col=""; [ "$USE_COLOR" = 1 ] && col=$'\033[38;5;'"${LOGO_COLORS[i]}m"
+      printf '  %s%s%s\n' "$col" "${LOGO[i]}" "$N"
+      [ "$LIVE" = 1 ] && sleep 0.03
+    done
+  else
+    printf '  %s✦ m a c c l e a n%s\n' "$ACC$B" "$N"
+  fi
+  printf '  %s✦ disk cleanup for macOS%s  %s·  v%s%s\n' "$CY" "$N" "$GR" "$VERSION" "$N"
+}
+want_logo() { [ "$LIVE" = 1 ] && [ "$SHOW_LOGO" = 1 ] && [ "$RUNMODE" != auto ]; }
+title_line() {
+  if want_logo; then logo; printf '\n  %s›%s %s%s%s\n\n' "$GR" "$N" "$B" "$1" "$N"
+  else printf '\n  %s✦ macclean%s %s›%s %s%s%s\n\n' "$ACC$B" "$N" "$GR" "$N" "$B" "$1" "$N"; fi
+}
 gauge() {
   local t a u pct col
   set -- $(df -k "$HOME" | awk 'NR==2{print $2, $4}'); t=$1; a=$2
@@ -630,7 +660,7 @@ parse_opts() {
       --notify)       NOTIFY=1 ;;
       --auto)         YES=1; NOTIFY=1; RUNMODE=auto ;;
       --clear)        CLEAR=1 ;;
-      --no-color)     ;;
+      --no-color|--no-logo) ;;
       -h|--help)      help_cmd "$CMD"; exit 0 ;;
       -*)             die "unknown option '$1' (see '$PROG $CMD --help')" ;;
       *)              POS+=("$1") ;;
@@ -880,7 +910,7 @@ _macclean() {
     '(-m --min-size)'{-m,--min-size}'[minimum size in MB]:MB:' '(-l --limit)'{-l,--limit}'[number of files]:count:' \\
     '(-t --trash)'{-t,--trash}'[choose files to move to the Trash]' '(-r --report)'{-r,--report}'[report file]:file:_files' \\
     '--weekly[weekly schedule]' '--monthly[monthly schedule]' '--notify[macOS notification when done]' \\
-    '--clear[clear history]' '--no-color[plain output]' '(-h --help)'{-h,--help}'[help]' '*:directory:_files -/'
+    '--clear[clear history]' '--no-color[plain output]' '--no-logo[hide the logo]' '(-h --help)'{-h,--help}'[help]' '*:directory:_files -/'
 }
 compdef _macclean macclean
 EOF
@@ -889,7 +919,7 @@ EOF
 _macclean() {
   local cur=\${COMP_WORDS[COMP_CWORD]}
   if [ \$COMP_CWORD -eq 1 ]; then COMPREPLY=(\$(compgen -W "scan clean big dupes status list history schedule completion help" -- "\$cur")); return; fi
-  COMPREPLY=(\$(compgen -W "on off status --yes --dry-run --projects --age --only --skip --min-size --limit --trash --report --weekly --monthly --notify --clear --no-color --help ${ALL_CATS}" -- "\$cur"))
+  COMPREPLY=(\$(compgen -W "on off status --yes --dry-run --projects --age --only --skip --min-size --limit --trash --report --weekly --monthly --notify --clear --no-color --no-logo --help ${ALL_CATS}" -- "\$cur"))
 }
 complete -F _macclean macclean
 EOF
@@ -963,7 +993,8 @@ help_cmd() {
       "  You get a notification with the space freed; details go to ~/.local/state/macclean/auto.log." ;;
     completion) H "${h1}$PROG completion [zsh|bash]${e} — print shell completion." "" \
       "  Add to ~/.zshrc:  eval \"\$($PROG completion zsh)\"" ;;
-    *) H "${ACC}${B}✦ macclean${e} ${g}$VERSION${e} — free up disk space on your Mac by removing junk and duplicate files." "" \
+    *) want_logo && { logo; say ""; }
+      H "${ACC}${B}✦ macclean${e} ${g}$VERSION${e} — free up disk space on your Mac by removing junk and duplicate files." "" \
       "${h1}USAGE${e}" "  $PROG <command> [options]" "" \
       "${h1}COMMANDS${e}" \
       "  ${c}scan${e}              Measure what can be cleaned (deletes nothing)" \
@@ -979,6 +1010,7 @@ help_cmd() {
       "${h1}GLOBAL OPTIONS${e}" \
       "  ${c}-h, --help${e}        Show help" \
       "  ${c}-V, --version${e}     Show version" \
+      "      ${c}--no-logo${e}     Don't show the ASCII-art logo (or set MACCLEAN_NO_LOGO=1)" \
       "      ${c}--no-color${e}    Plain output (or set NO_COLOR=1)" "" \
       "${h1}EXAMPLES${e}" \
       "  $PROG scan                   ${g}# what's taking space?${e}" \
@@ -998,7 +1030,7 @@ help_cmd() {
 
 CMD="${1:-}"
 case "$CMD" in
-  ""|-h|--help|--no-color) CMD=""; help_cmd; exit 0 ;;
+  ""|-h|--help|--no-color|--no-logo) CMD=""; help_cmd; exit 0 ;;
   -V|--version) say "$PROG $VERSION"; exit 0 ;;
   help)         shift; help_cmd "${1:-}"; exit 0 ;;
   completion)   shift; cmd_completion "${1:-zsh}"; exit 0 ;;
